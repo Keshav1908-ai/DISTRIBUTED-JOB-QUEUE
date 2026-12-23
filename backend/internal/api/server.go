@@ -49,6 +49,8 @@ type Options struct {
 	// RateLimit is the per-client request rate (req/s); 0 disables it.
 	RateLimit float64
 	RateBurst int
+	// UIDir is the built dashboard (frontend/dist); empty or missing = API only.
+	UIDir string
 }
 
 type Server struct {
@@ -89,7 +91,13 @@ func New(d Deps, o Options) *Server {
 	_ = r.SetTrustedProxies(nil)
 	r.Use(requestIDMiddleware(), recovery(d.Log), accessLog(d.Log), securityHeaders(), cors(o.CORSOrigins),
 		bodyLimit(int64(o.MaxPayloadBytes)+64<<10), rateLimit(o.RateLimit, o.RateBurst))
-	r.NoRoute(func(c *gin.Context) { abort(c, http.StatusNotFound, "not_found", "route not found") })
+	ui := uiHandler(o.UIDir)
+	r.NoRoute(func(c *gin.Context) {
+		if ui != nil && ui(c) {
+			return
+		}
+		abort(c, http.StatusNotFound, "not_found", "route not found")
+	})
 	r.NoMethod(func(c *gin.Context) {
 		abort(c, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 	})
@@ -166,6 +174,9 @@ func New(d Deps, o Options) *Server {
 	s.router = r
 	return s
 }
+
+// UIEnabled reports whether the dashboard is being served.
+func (s *Server) UIEnabled() bool { return uiHandler(s.opts.UIDir) != nil }
 
 func jsonMarshal(v any) ([]byte, error) { return json.Marshal(v) }
 

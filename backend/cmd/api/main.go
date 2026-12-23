@@ -102,8 +102,13 @@ func run() error {
 	srv = api.New(api.Deps{Store: db, Jobs: jobSvc, Queues: queueSvc, Engine: eng, Log: log,
 		Schedules: scheduler.NewService(db, cfg.MaxPayloadBytes, log), Metrics: collector, Hub: hub}, api.Options{
 		CORSOrigins: cfg.CORSOrigins, MaxPayloadBytes: cfg.MaxPayloadBytes, HandlerTypes: reg.Types(),
-		RateLimit: cfg.APIRateLimit, RateBurst: cfg.APIRateBurst,
+		RateLimit: cfg.APIRateLimit, RateBurst: cfg.APIRateBurst, UIDir: cfg.UIDir,
 	})
+	if srv.UIEnabled() {
+		log.Info("dashboard enabled", "dir", cfg.UIDir)
+	} else {
+		log.Info("dashboard not built; serving the API only", "hint", "cd frontend && npm install && npm run build")
+	}
 
 	httpSrv := &http.Server{
 		Addr:              cfg.HTTPAddr,

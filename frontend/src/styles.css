@@ -1,0 +1,176 @@
+@import "tailwindcss";
+
+/* QueueFlow design tokens.
+   Light: cool steel paper, white panels, blue-black ink, one indigo accent.
+   Dark is a selected set of steps, not an inversion. Status colours are
+   reserved for health (always with an icon + label); chart series use the
+   validated categorical slots (see src/lib/chart-theme.ts). */
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+:root {
+  color-scheme: light;
+  --qf-paper: #ebeef1;
+  --qf-panel: #ffffff;
+  --qf-sunken: #f4f6f8;
+  --qf-ink: #16202a;
+  --qf-ink-2: #56616c;
+  --qf-ink-3: #7d8790;
+  --qf-rule: #d6dce1;
+  --qf-rule-strong: #b9c2cc;
+  --qf-accent: #3346b8;
+  --qf-accent-ink: #ffffff;
+  --qf-accent-soft: #e3e7fa;
+  --qf-slot-idle: #dfe4e9;
+  --qf-good: #0aac23;
+  --qf-good-ink: #006c10;
+  --qf-warning: #fbb315;
+  --qf-warning-ink: #8a5a00;
+  --qf-serious: #f18a59;
+  --qf-critical: #dc3c3d;
+  --qf-critical-ink: #b3261e;
+  --qf-focus: #3346b8;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --qf-paper: #14191f;
+  --qf-panel: #1b2129;
+  --qf-sunken: #171c23;
+  --qf-ink: #e4e8ec;
+  --qf-ink-2: #98a2ad;
+  --qf-ink-3: #77818c;
+  --qf-rule: #2b333c;
+  --qf-rule-strong: #3b4550;
+  --qf-accent: #8c9bff;
+  --qf-accent-ink: #10152e;
+  --qf-accent-soft: #252c4f;
+  --qf-slot-idle: #29313a;
+  --qf-good: #0aac23;
+  --qf-good-ink: #53c556;
+  --qf-warning: #fbb315;
+  --qf-warning-ink: #fbb315;
+  --qf-serious: #f18a59;
+  --qf-critical: #dc3c3d;
+  --qf-critical-ink: #f07a7b;
+  --qf-focus: #8c9bff;
+}
+
+@theme inline {
+  --font-sans: "Barlow", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-display: "Barlow Semi Condensed", "Barlow", system-ui, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+
+  --color-paper: var(--qf-paper);
+  --color-panel: var(--qf-panel);
+  --color-sunken: var(--qf-sunken);
+  --color-ink: var(--qf-ink);
+  --color-ink-2: var(--qf-ink-2);
+  --color-ink-3: var(--qf-ink-3);
+  --color-rule: var(--qf-rule);
+  --color-rule-strong: var(--qf-rule-strong);
+  --color-accent: var(--qf-accent);
+  --color-accent-ink: var(--qf-accent-ink);
+  --color-accent-soft: var(--qf-accent-soft);
+  --color-slot-idle: var(--qf-slot-idle);
+  --color-good: var(--qf-good);
+  --color-good-ink: var(--qf-good-ink);
+  --color-warning: var(--qf-warning);
+  --color-warning-ink: var(--qf-warning-ink);
+  --color-serious: var(--qf-serious);
+  --color-critical: var(--qf-critical);
+  --color-critical-ink: var(--qf-critical-ink);
+
+  /* Type scale (1.2 minor third around a 15px body). */
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1.1rem;
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.2rem;
+  --text-base: 0.9375rem;
+  --text-base--line-height: 1.45rem;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.55rem;
+  --text-xl: 1.5rem;
+  --text-xl--line-height: 1.9rem;
+  --text-2xl: 2rem;
+  --text-2xl--line-height: 2.3rem;
+  --text-hero: 3.25rem;
+  --text-hero--line-height: 1;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    background: var(--qf-paper);
+    color: var(--qf-ink);
+    font-family: var(--font-sans);
+    font-size: var(--text-base);
+    line-height: var(--text-base--line-height);
+    -webkit-font-smoothing: antialiased;
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    font-weight: 600;
+    letter-spacing: -0.005em;
+  }
+  :focus-visible {
+    outline: 2px solid var(--qf-focus);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+  ::selection {
+    background: var(--qf-accent-soft);
+  }
+  table {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer components {
+  /* A panel is a white plane on the steel paper. Hierarchy comes from
+     radius + rule weight, not shadows. */
+  .panel {
+    background: var(--qf-panel);
+    border: 1px solid var(--qf-rule);
+    border-radius: 10px;
+    /* As a grid/flex item, shrink to the track; wide tables scroll inside. */
+    min-width: 0;
+  }
+  .rule-t {
+    border-top: 1px solid var(--qf-rule);
+  }
+  .num {
+    font-family: var(--font-display);
+    font-feature-settings: "lnum";
+  }
+  .tnum {
+    font-variant-numeric: tabular-nums;
+  }
+  .id {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    letter-spacing: -0.01em;
+  }
+}
+
+/* Slot board: a busy slot fades in; reduced motion turns it off. */
+.slot {
+  transition: background-color 280ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .slot {
+    transition: none;
+  }
+}
+
+/* Recharts: keep focus rings off SVG wrappers (cells carry their own). */
+.recharts-wrapper:focus,
+.recharts-surface:focus {
+  outline: none;
+}

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>QueueFlow</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='1' y='3' width='4' height='4' rx='1' fill='%233346B8'/%3E%3Crect x='6' y='3' width='4' height='4' rx='1' fill='%233346B8'/%3E%3Crect x='11' y='3' width='4' height='4' rx='1' fill='%23B9C2CC'/%3E%3Crect x='1' y='9' width='4' height='4' rx='1' fill='%233346B8'/%3E%3Crect x='6' y='9' width='4' height='4' rx='1' fill='%23B9C2CC'/%3E%3Crect x='11' y='9' width='4' height='4' rx='1' fill='%23B9C2CC'/%3E%3C/svg%3E" />
+    <script>
+      // Apply the saved theme before first paint (no flash).
+      (function () {
+        var p = localStorage.getItem("qf-theme") || "system";
+        var dark = p === "dark" || (p === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

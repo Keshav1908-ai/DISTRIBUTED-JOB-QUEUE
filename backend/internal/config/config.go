@@ -44,6 +44,9 @@ type Config struct {
 	MetricsInterval  time.Duration
 	MetricsRetention time.Duration
 
+	// UIDir is the built dashboard served at /; missing = API only.
+	UIDir string
+
 	ShutdownTimeout time.Duration
 }
 
@@ -80,6 +83,7 @@ func Load(envFile string) (Config, error) {
 		SchedulerTick:         duration("QF_SCHEDULER_TICK", time.Second, &errs),
 		MetricsInterval:       duration("QF_METRICS_INTERVAL", 10*time.Second, &errs),
 		MetricsRetention:      duration("QF_METRICS_RETENTION", 7*24*time.Hour, &errs),
+		UIDir:                 str("QF_UI_DIR", "../frontend/dist"),
 	}
 	if c.MaxPending < 0 {
 		errs = append(errs, "QF_MAX_PENDING must be >= 0")

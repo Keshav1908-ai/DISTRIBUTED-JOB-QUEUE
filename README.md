@@ -7,11 +7,11 @@ cloud services. Persistence is a single SQLite file through a pure-Go driver
 (no CGO). The architecture keeps Redis and PostgreSQL as drop-in upgrades
 behind interfaces.
 
-> **Status:** Phases 1–4 of 6 are complete. The backend is feature complete:
-> priority scheduling, concurrent workers, retries, a DLQ, cancellation,
-> timeouts, crash recovery, cron schedules, analytics, Prometheus metrics, a
-> live SSE stream, backpressure and chaos controls. The dashboard comes in
-> Phase 5. See
+> **Status:** Phases 1–5 of 6 are complete: the backend (priority
+> scheduling, concurrent workers, retries, a DLQ, cancellation, timeouts,
+> crash recovery, cron schedules, analytics, Prometheus metrics, a live SSE
+> stream, backpressure, chaos controls) and the live dashboard. Phase 6 adds
+> load testing, benchmarks and an OpenAPI spec. See
 > [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for progress and
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, the
 > concurrency decisions and the sequence diagrams.
@@ -19,7 +19,7 @@ behind interfaces.
 ## Requirements
 
 - Go 1.21+ (older versions fetch the pinned toolchain automatically; developed on 1.27). Nothing else for the backend.
-- Node 20+ for the dashboard (Phase 5).
+- Node 20+, only to build the dashboard (about 225 MB of `node_modules`). The built dashboard is served by the Go server, so Node isn't needed to run it.
 
 ## Run the backend
 
@@ -32,6 +32,36 @@ On first start this creates `backend/data/queueflow.db`, applies migrations,
 starts 4 embedded workers (4 slots each) and listens on `http://127.0.0.1:8080`.
 Stop it with Ctrl+C for a graceful shutdown: in-flight jobs finish (or are
 released back to the queue at the deadline) and the workers deregister.
+
+## Dashboard
+
+Build it once; the Go server then serves it at `http://127.0.0.1:8080/`:
+
+```bash
+cd frontend
+npm install
+npm run build        # writes frontend/dist, which the api serves (QF_UI_DIR)
+```
+
+Restart `go run ./cmd/api` from `backend/` after the first build (the server
+logs `dashboard enabled`). Until then it serves the API only.
+
+To work on the dashboard with hot reload, run the backend as usual and, in a
+second terminal:
+
+```bash
+cd frontend
+npm run dev          # http://localhost:5173, proxies /api to :8080 (QF_API overrides)
+```
+
+Other scripts: `npm run typecheck`, `npm test`, `npm run preview`.
+
+The npm scripts call each tool through `node` instead of the usual `.bin`
+shims, because those shims break when the project path contains `&` (as it
+does on the development machine).
+
+The Testing page is the quickest tour: send the *Long* preset, crash a busy
+worker, and watch its jobs get recovered on Overview and in Events.
 
 ### Standalone worker processes (optional)
 
@@ -97,6 +127,7 @@ curl  http://127.0.0.1:8080/api/v1/system/status
 | `GET/PUT /api/v1/chaos/settings`, `POST /chaos/stall-db`, `GET /demo/presets`, `POST /demo/workload` | Fault injection (extra latency, failure rate, DB writer stall) and demo workload presets |
 | `GET /metrics` | Prometheus text format |
 | `GET /health` · `/ready` · `/api/v1/system/status` | Liveness, readiness, system overview (including the live worker pool and dispatcher state) |
+| `GET /` and any other page path | The dashboard, when `frontend/dist` has been built |
 
 Submissions get `429` with `Retry-After` when a queue's `max_depth` or
 `QF_MAX_PENDING` is exceeded, and when a client goes over the per-IP API rate limit.
@@ -107,6 +138,10 @@ Submissions get `429` with `Retry-After` when a queue's `max_depth` or
 cd backend
 go vet ./...
 go test ./...
+
+cd ../frontend
+npm run typecheck
+npm test
 ```
 
 ## Layout
@@ -130,6 +165,10 @@ backend/
   internal/jobs      submission, validation, idempotency, cancellation
   internal/queues    queue management
   internal/api       Gin router, middleware, handlers
+frontend/
+  src/pages          one file per page (lazily loaded)
+  src/components     layout, slot board, charts, tables, dialogs, ui/ primitives
+  src/lib            typed API client, live stream, hooks, formatting, theme
 docs/ARCHITECTURE.md design, decisions, diagrams
 ```
 

@@ -17,7 +17,7 @@ added later behind existing interfaces instead of by rewrite.
 ```mermaid
 flowchart LR
     subgraph Clients
-        UI[React dashboard<br/>Vite · Tailwind · shadcn]
+        UI[React dashboard ✅<br/>served by the api from frontend/dist]
         CLI[API clients · seed · k6]
     end
 
@@ -329,6 +329,28 @@ deregister workers (`OFFLINE`) → close the DB.
 - **Chaos knobs are global atomics** read by the demo handlers. A DB stall
   holds the single writer connection, which the dashboard shows as write
   latency followed by recovery.
+
+### Implementation notes (Phase 5: dashboard)
+- **One process, one port.** The dashboard is a static build served by the
+  Gin `NoRoute` handler, so there's no Node at runtime and no CORS in
+  production. Order of precedence: real API routes, then real files in
+  `dist`, then `index.html` for extensionless page paths (client-side
+  routing). Anything under `/api/`, and any missing file with an extension,
+  stays a `404`, so a broken asset link fails loudly instead of returning
+  HTML.
+- **Live updates without a cache stampede.** The browser holds one
+  `EventSource`. Events are buffered for 400 ms, merged into feeds (deduped by
+  ID, newest first, capped at 300), and translated into the set of query
+  keys they make stale. Those are invalidated at most every 1.5 s. Header
+  counts come straight from the `stats` frames, with no polling.
+- **A new subscriber starts at the head.** Each SSE subscriber records the
+  newest event ID when it connects (or its `Last-Event-ID`) and is never sent
+  anything at or below it. If the hub's cursor moved while the subscriber
+  was registering, that gap is replayed as backlog. So a client gets no
+  history flood and loses no event, whatever the timing.
+- **Server state lives in TanStack Query; view state in the URL.** Filters,
+  ranges and paging are search parameters, so every view can be bookmarked
+  and the back button works. Nothing is copied into a client-side store.
 
 ## 6. Sequence diagrams
 

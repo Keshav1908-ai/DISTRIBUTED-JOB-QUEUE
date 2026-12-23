@@ -10,8 +10,8 @@ _Last updated: 2026-12-23_
 | 2 | Dispatcher (priority + aging) & concurrent worker pool, claim/lease/ack, heartbeats, standalone worker | ✅ Complete |
 | 3 | Retry/backoff, cancellation, timeouts, DLQ, lease reaper, startup recovery, graceful shutdown | ✅ Complete |
 | 4 | Remaining REST endpoints (retry/replay/delete, workers, DLQ, schedules + cron, analytics, worker scaling, chaos actions) + SSE + `max_depth` backpressure | ✅ Complete |
-| 5 | React dashboard (QueueFlow): all pages, live updates, chaos/testing panel | ⏭ Next |
-| 6 | Integration & failure tests, load-test script, benchmark report, docs polish | Pending |
+| 5 | React dashboard (QueueFlow): all pages, live updates, chaos/testing panel | ✅ Complete |
+| 6 | Integration & failure tests, load-test script, benchmark report, docs polish | ⏭ Next |
 
 ## Completed modules
 
@@ -81,9 +81,33 @@ _Last updated: 2026-12-23_
   - `GET /demo/presets` and `POST /demo/workload` provide 10 presets (mixed, failing, long, timeouts, priority, load-test, …). The workload endpoint creates the demo queues on demand.
 - **Engine**: `AddLoop` runs the cron scheduler and the metrics sampler on the engine's lifecycle. The engine stays decoupled from both.
 
+### Phase 5: the dashboard
+- **Stack** (`frontend/`): React 19, TypeScript (strict), Vite, Tailwind CSS v4, shadcn-style components built on Radix primitives and `class-variance-authority`, Recharts, Lucide, Motion, TanStack Query and React Router. No component kit or CSS framework beyond these.
+- **One process at runtime.** `npm run build` writes `frontend/dist`, and `go run ./cmd/api` serves it at `/` (`QF_UI_DIR`), so Node is needed only to build. Unknown page paths fall back to `index.html` for client-side routes. Hashed `/assets/*` are cached as immutable. A missing asset is a real `404`, and `/api/*` keeps its JSON `404`. Path traversal is blocked by `http.Dir`. Pages get a strict same-origin Content-Security-Policy. If the dashboard hasn't been built, the server runs API-only and logs how to build it.
+- **Live data**: one `EventSource` to `/api/v1/stream` per tab.
+  - `stats` frames drive the header (waiting, running, busy slots).
+  - `event` frames are batched every 400 ms, deduplicated by ID and merged into the feeds. Changed query keys are invalidated at most every 1.5 s, so a burst of 1,000 events causes a few refetches, not 1,000.
+  - Queries keep previous data while refetching, so charts never flash a skeleton.
+  - An unreachable server shows a banner. 4xx errors are not retried.
+- **Pages**:
+  - *Overview*: busy-slot headline with the **slot board** (one cell per worker slot, lit while busy), stat tiles with change vs the previous window, throughput and queue-depth charts, queues table, live activity.
+  - *Jobs*: filters kept in the URL (status and priority chips, queue, type, search, sort), bulk retry, replay, cancel and delete, submit dialog. *Job detail*: actions, facts, error with stack, payload and result, attempts, timeline.
+  - *Queues*: per-queue status bar, create and edit (concurrency, rate limit, max depth, policy), pause and resume, delete with force.
+  - *Workers*: pool size slider (0–16), slot board, table with CPU, memory and heartbeat, crash button. *Worker detail*: throughput, latency, CPU and memory charts, recent attempts.
+  - *Dead letters*: why-they-failed and by-type breakdowns, category chips, bulk and all-at-once retry or delete.
+  - *Schedules*: list with enable switch and run-now; editor with presets and a live preview of the cron description and next runs. *Schedule detail*: recent jobs.
+  - *Analytics*: throughput, run-time and wait percentiles, utilisation, failures by category, type, priority and top errors, each filterable by range, queue and type.
+  - *Events*: keyset-paged history with live arrivals and filters.
+  - *Testing*: workload presets, crash a busy worker, fault injection (latency and failure rate), DB writer stall, guided scenarios and a warnings feed.
+- **Design**: an ops-console look with steel-grey paper, white panels and one indigo accent. Barlow for text, Barlow Semi Condensed for headings and figures, monospace only for IDs. Light, dark and system themes, chosen before first paint.
+  - Chart colors follow a fixed, validated categorical order per theme.
+  - Status colors are reserved and always paired with an icon and a label.
+  - Every chart has a legend and a table view.
+  - Motion is used only for arriving events and the bulk-action bar, and respects reduced-motion settings.
+- **Performance**: each page is its own lazily loaded chunk; the app shell is 151 KB gzip and charts 122 KB gzip.
+
 ## Pending modules
 
-- **Phase 5**: the React dashboard (all pages, SSE live updates, chaos/testing panel, worker scaling UI).
 - **Phase 6**: load-test script, benchmark report, OpenAPI spec, more failure simulations, docs polish.
 
 ## Known issues / limitations
@@ -96,11 +120,14 @@ _Last updated: 2026-12-23_
 - No authentication (the API binds to `127.0.0.1` by default).
 - Analytics scan at most 50,000 rows per query (`metrics.MaxRows`). Results over that are flagged `truncated: true`. Pre-aggregated rollups would be the next step at higher volumes.
 - The rate limiter and the SSE hub are in-memory and per process, which suits the single-node design.
+- The dashboard has no automated browser tests. It was checked by rendering every page headlessly against a live server (below), and its logic (formatting, event merging, API error mapping) has unit tests.
 - Failure categories of historical attempts are derived from the attempt outcome and the error text the pool writes. A handler's own wording (for example "timed out") is deliberately not trusted.
 
 ## Tests executed
 
-`cd backend && go vet ./... && go test ./...`: all packages pass. The stream suite was repeated 12× and the engine/queue suites 5× without failure.
+`cd backend && go vet ./... && go test ./...`: all packages pass (full suite run twice in a row). The stream suite was repeated 15× and the two engine throughput tests 5× without failure.
+
+`cd frontend && npm run typecheck && npm test && npm run build`: typecheck clean, 16 unit tests pass, and the production build succeeds without size warnings.
 
 | Package | Highlights |
 |---|---|
@@ -111,9 +138,10 @@ _Last updated: 2026-12-23_
 | `engine` (integration, real SQLite + workers) | **400 jobs × (4 workers × 8 slots): each executed exactly once**; retry then success with attempt history and stacks; DLQ vs `FAILED`; permanent error, panic and unknown type; timeout and grace period; cancelling running and queued jobs; strict priority order and pause; **worker crash → OFFLINE → recovered → completed by another worker**; **restart recovers a job leased for 1 h immediately**; graceful drain vs release at the deadline; **standalone pollers on separate DB handles: 200 jobs, each executed once**; resize; delayed job never runs early; **analytics, samples and Prometheus output checked against a real run**; `AddLoop` |
 | `scheduler` | cron parsing, edge cases and DST; due schedule fires once; **3 h of missed per-minute windows → exactly 1 job**; **8 concurrent ticks on 2 DB handles → exactly 1 job**; disabled schedules; validation; timezone-correct next runs |
 | `metrics` | failure classification (handler text is not mistaken for a timeout), range bucketing, percentiles, error-key normalisation |
-| `stream` | tails events and sends stats; `Last-Event-ID` backfill; a slow subscriber is dropped while a fast one keeps its stream |
-| `api` | endpoints, validation, idempotency, CORS, 200 concurrent HTTP submissions; DLQ categories, filters, summary, retry, replay, bulk delete; job bulk ops; schedules CRUD, preview, trigger; **backpressure 429 (global and per-queue)**; **rate limit 429, including spoofed `X-Forwarded-For`**; chaos validation; demo workload; analytics; `/metrics`; **a real SSE connection receiving stats and a live `job.created` event** |
+| `stream` | tails events and sends stats; `Last-Event-ID` backfill; a slow subscriber is dropped while a fast one keeps its stream; a new subscriber never receives history, however late the hub's cursor is |
+| `api` | endpoints, validation, idempotency, CORS, 200 concurrent HTTP submissions; DLQ categories, filters, summary, retry, replay, bulk delete; job bulk ops; schedules CRUD, preview, trigger; **backpressure 429 (global and per-queue)**; **rate limit 429, including spoofed `X-Forwarded-For`**; chaos validation; demo workload; analytics; `/metrics`; **a real SSE connection receiving stats and a live `job.created` event**; dashboard serving (SPA fallback, immutable assets, CSP, missing asset 404, path traversal, API 404s unchanged, API-only when not built) |
 | `config` | .env parsing incl. inline comments and quotes, precedence, validation |
+| `frontend` (Vitest) | number, duration, axis and time formatting; live event merging (dedupe, order, cap) and which queries an event invalidates; API error mapping including `429` with `Retry-After` |
 
 **Phase 4 live smoke run** (real binary, 3 → 5 embedded workers, 2026-12-23):
 - 320 demo jobs were submitted (`mixed` + `failing`). A per-minute schedule fired twice in about 75 s. The SSE stream delivered 97 events and 2 stats frames in 3 s.
@@ -130,8 +158,20 @@ _Last updated: 2026-12-23_
 - About 4 s later the api marked it `DEGRADED`. When the leases expired, the reaper re-queued all 3 jobs, each with attempt 1 `ABANDONED`. It then declared the worker `OFFLINE`.
 - The embedded workers completed all 3 jobs on attempt 2. All 5 jobs ended `COMPLETED`, and none was lost or executed twice concurrently.
 
-## Next implementation steps (Phase 5)
+**Phase 5 dashboard run** (real binary serving `frontend/dist`, 2026-12-23):
+- About 550 demo jobs were sent (`mixed` and `long`) while every page was rendered in headless Edge at 1440 px (light and dark) and 390 px. No page logged a console error, and live counts, the slot board and charts updated from the stream.
+- The review found and fixed:
+  - At 390 px, Overview, Workers and Events scrolled sideways. Causes: panels in grid tracks wouldn't shrink, screen-reader-only text escaped table scroll areas, and long job IDs in event messages didn't wrap.
+  - Wait-time axis labels ("33 m 20 s") wrapped; axes now use one unit ("33 m").
+  - The throughput subtitle read "per 1 m 00 s" instead of "per minute", and a preset was titled "Ai".
+- Two flaky tests were fixed along the way:
+  - **SSE**: a subscriber that connected before the hub's first cursor read could receive old events. Each subscriber now starts at the event head when it connects (or after its `Last-Event-ID`). Events written while it registers are replayed, not lost.
+  - **Engine**: the two "nothing fails, so each job runs once" tests used a 600 ms lease. With 400 concurrent submissions on one SQLite writer, an acknowledgement could wait longer than that. The lease then expired, the reaper re-queued the job, the late acknowledgement was rejected by the fencing token, and the job ran a second time. That is correct at-least-once recovery, but not what those tests measure, so they now use a 10 s lease. The crash and recovery tests keep the short timings.
 
-1. Scaffold `frontend/` with Vite, React, TypeScript, Tailwind, shadcn/ui, Recharts, Lucide and Framer Motion. Use a typed API client and an SSE hook (`EventSource` with `Last-Event-ID` resume and dedupe by event ID).
-2. Build the pages: Overview, Jobs (filters, detail drawer with timeline and attempts), Queues, Workers (scale slider, crash button, per-worker metrics), Dead Letter Queue (categories, bulk actions), Schedules (cron builder with live preview), Analytics, Events, and Testing/Chaos (workload presets, chaos knobs, DB stall).
-3. Give every page loading, empty and error states, and handle 429 backpressure and rate-limit responses.
+## Next implementation steps (Phase 6)
+
+1. Load-test script (pure Go, no k6 needed) that submits at a target rate, records submit latency and end-to-end completion, and reports throughput and p50/p95/p99.
+2. Benchmark report (`docs/BENCHMARKS.md`) from real runs: worker counts × concurrency, priority policies, SQLite write ceiling, recovery time after a crash.
+3. OpenAPI 3 spec for every endpoint, served at `/api/openapi.json`.
+4. More failure simulations as automated tests: repeated crashes, crash during retry backoff, DB stall during a burst, restart under load.
+5. Docs polish: a getting-started walkthrough of the dashboard and a demo script.

@@ -52,6 +52,10 @@ type Subscriber struct {
 	// Done is closed when the hub drops a slow subscriber.
 	Done chan struct{}
 	once sync.Once
+	// after is the newest event the client already has (set before the
+	// subscriber is registered, read-only afterwards). Live events at or
+	// below it are skipped: no history flood, no backlog duplicates.
+	after int64
 }
 
 func (s *Subscriber) kill() { s.once.Do(func() { close(s.Done) }) }
@@ -187,6 +191,9 @@ func (h *Hub) broadcast(batch ...Message) {
 func (h *Hub) deliver(s *Subscriber, batch []Message) {
 	var deadline <-chan time.Time
 	for _, m := range batch {
+		if m.ID != 0 && m.ID <= s.after {
+			continue
+		}
 		select {
 		case s.C <- m:
 			continue
@@ -225,6 +232,7 @@ func (h *Hub) drop(s *Subscriber) {
 // returned for replay (capped at Backfill); the caller sends them first.
 func (h *Hub) Subscribe(ctx context.Context, lastEventID int64) (*Subscriber, []Message, error) {
 	var backlog []Message
+	after := lastEventID
 	if lastEventID > 0 {
 		evs, err := h.events.ListEvents(ctx, store.EventFilter{AfterID: lastEventID, Ascending: true, Limit: h.cfg.Backfill})
 		if err != nil {
@@ -232,14 +240,43 @@ func (h *Hub) Subscribe(ctx context.Context, lastEventID int64) (*Subscriber, []
 		}
 		for _, ev := range evs {
 			backlog = append(backlog, encodeEvent(ev))
+			after = ev.ID
+		}
+	} else {
+		// A fresh client starts at the head: history is served by /events.
+		head, err := h.events.ListEvents(ctx, store.EventFilter{Limit: 1})
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(head) > 0 {
+			after = head[0].ID
 		}
 	}
-	s := &Subscriber{C: make(chan Message, h.cfg.Buffer), Done: make(chan struct{})}
+	s := &Subscriber{C: make(chan Message, h.cfg.Buffer), Done: make(chan struct{}), after: after}
 	h.mu.Lock()
 	h.subs[s] = struct{}{}
+	cursor := h.lastID.Load()
 	h.mu.Unlock()
-	// Events between the backlog query and registration may be delivered
-	// twice; clients dedupe by event ID.
+	// From here the hub delivers everything above cursor. If an idle hub
+	// moved its cursor past after before we registered, the gap
+	// (after, cursor] was never broadcast to us: replay it.
+	for cursor > after {
+		evs, err := h.events.ListEvents(ctx, store.EventFilter{AfterID: after, Ascending: true, Limit: 200})
+		if err != nil {
+			h.Unsubscribe(s)
+			return nil, nil, err
+		}
+		for _, ev := range evs {
+			if ev.ID > cursor {
+				break
+			}
+			backlog = append(backlog, encodeEvent(ev))
+			after = ev.ID
+		}
+		if len(evs) < 200 {
+			break
+		}
+	}
 	return s, backlog, nil
 }
 

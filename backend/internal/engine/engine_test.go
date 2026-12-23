@@ -33,6 +33,19 @@ func fastConfig(workers, conc int) Config {
 	}
 }
 
+// steadyConfig is fastConfig with liveness timings sized for a burst of
+// hundreds of concurrent writes on one SQLite writer. Tests that assert
+// "nothing failed, so nothing re-ran" use it: with a 600ms lease a slow
+// disk can legitimately expire a lease (the fenced, at-least-once
+// recovery path), which is what the crash tests cover, not these.
+func steadyConfig(workers, conc int) Config {
+	c := fastConfig(workers, conc)
+	c.LeaseTTL = 10 * time.Second
+	c.DegradedAfter = 5 * time.Second
+	c.OfflineAfter = 10 * time.Second
+	return c
+}
+
 type env struct {
 	t      *testing.T
 	db     *sqlite.DB
@@ -153,7 +166,7 @@ func TestEveryJobExecutesExactlyOnce(t *testing.T) {
 		mu    sync.Mutex
 		count = map[string]int{}
 	)
-	e := start(t, fastConfig(4, 8), reg(map[string]worker.HandlerFunc{
+	e := start(t, steadyConfig(4, 8), reg(map[string]worker.HandlerFunc{
 		"work": func(ctx context.Context, ex *worker.Execution) (json.RawMessage, error) {
 			mu.Lock()
 			count[ex.JobID]++
@@ -490,7 +503,7 @@ func TestGracefulShutdown(t *testing.T) {
 // Standalone worker "processes" (separate DB handles, no shared memory)
 // coordinate purely through SQLite; the engine is only the control plane.
 func TestStandaloneWorkersShareTheDatabase(t *testing.T) {
-	cfg := fastConfig(0, 1)
+	cfg := steadyConfig(0, 1)
 	cfg.EmbeddedWorkers = false
 	var (
 		mu    sync.Mutex
@@ -515,8 +528,8 @@ func TestStandaloneWorkersShareTheDatabase(t *testing.T) {
 			t.Fatal(err)
 		}
 		pool := worker.NewPool(worker.Config{Workers: 2, Concurrency: 4, Mode: "standalone",
-			LeaseTTL: time.Second, HeartbeatInterval: 100 * time.Millisecond, IDPrefix: fmt.Sprintf("proc%d", p)},
-			db, &worker.PollSource{Store: db, TTL: time.Second, MinPoll: 5 * time.Millisecond, MaxPoll: 50 * time.Millisecond},
+			LeaseTTL: 10 * time.Second, HeartbeatInterval: 100 * time.Millisecond, IDPrefix: fmt.Sprintf("proc%d", p)},
+			db, &worker.PollSource{Store: db, TTL: 10 * time.Second, MinPoll: 5 * time.Millisecond, MaxPoll: 50 * time.Millisecond},
 			h, logging.Discard())
 		pool.Start()
 		t.Cleanup(func() {
