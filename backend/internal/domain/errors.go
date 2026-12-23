@@ -20,6 +20,9 @@ var (
 	// was finished by someone else).
 	ErrLeaseLost = errors.New("lease lost")
 	ErrProtected = errors.New("resource is protected")
+	// ErrBackpressure: admission control rejected new work (queue or system
+	// is at its configured depth limit).
+	ErrBackpressure = errors.New("backpressure: too many pending jobs")
 )
 
 // ValidationError is returned for bad client input. Field is the JSON field.

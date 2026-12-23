@@ -39,8 +39,11 @@ type Job struct {
 	Priority  Priority        `json:"priority"`
 	Status    Status          `json:"status"`
 
-	MaxAttempts      int           `json:"max_attempts"`
-	Attempts         int           `json:"attempts"`
+	MaxAttempts int `json:"max_attempts"`
+	Attempts    int `json:"attempts"`
+	// AttemptBudget is the attempts granted per round (max_retries + 1);
+	// a manual retry grants another budget.
+	AttemptBudget    int           `json:"attempt_budget"`
 	TimeoutSeconds   int           `json:"timeout_seconds"`
 	RetryStrategy    RetryStrategy `json:"retry_strategy"`
 	RetryBaseDelayMs int64         `json:"retry_base_delay_ms"`
@@ -55,7 +58,10 @@ type Job struct {
 
 	// RunAt is the earliest time the job may be dispatched (scheduled jobs and
 	// retry backoff both move it forward).
-	RunAt       time.Time  `json:"run_at"`
+	RunAt time.Time `json:"run_at"`
+	// EnqueuedAt is when the job first became eligible this round (queue
+	// wait is measured from here).
+	EnqueuedAt  time.Time  `json:"enqueued_at"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
 	StartedAt   *time.Time `json:"started_at,omitempty"`
@@ -245,4 +251,42 @@ type Worker struct {
 	LastHeartbeat time.Time    `json:"last_heartbeat"`
 	StartedAt     time.Time    `json:"started_at"`
 	StoppedAt     *time.Time   `json:"stopped_at,omitempty"`
+	// Resource usage of the worker's process, reported with heartbeats.
+	CPUPercent float64 `json:"cpu_percent"`
+	MemBytes   int64   `json:"mem_bytes"`
+	Goroutines int     `json:"goroutines"`
+}
+
+// HeartbeatInfo is what a worker reports on every beat.
+type HeartbeatInfo struct {
+	Status     WorkerStatus
+	ActiveJobs int
+	CPUPercent float64
+	MemBytes   int64
+	Goroutines int
+}
+
+// Schedule is a recurring job definition driven by a cron expression.
+type Schedule struct {
+	ID             string          `json:"id"`
+	Name           string          `json:"name"`
+	QueueID        string          `json:"queue_id"`
+	QueueName      string          `json:"queue"`
+	JobType        string          `json:"job_type"`
+	Payload        json.RawMessage `json:"payload"`
+	Priority       Priority        `json:"priority"`
+	MaxAttempts    int             `json:"max_attempts"`
+	TimeoutSeconds int             `json:"timeout_seconds"`
+	CronExpression string          `json:"cron_expression"`
+	Timezone       string          `json:"timezone"`
+	Enabled        bool            `json:"enabled"`
+	NextRunAt      *time.Time      `json:"next_run_at,omitempty"`
+	LastRunAt      *time.Time      `json:"last_run_at,omitempty"`
+	LastJobID      string          `json:"last_job_id,omitempty"`
+	LastError      string          `json:"last_error,omitempty"`
+	FireCount      int             `json:"fire_count"`
+	CreatedAt      time.Time       `json:"created_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+	// Description is a human-readable rendering of CronExpression.
+	Description string `json:"description,omitempty"`
 }

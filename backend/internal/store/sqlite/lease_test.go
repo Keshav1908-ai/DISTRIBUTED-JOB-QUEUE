@@ -296,7 +296,7 @@ func TestRecoverableJobsAndWorkerHealth(t *testing.T) {
 	}
 	// "dead" stops heartbeating -> degraded, then offline -> its job becomes recoverable.
 	future := time.Now().Add(10 * time.Second)
-	db.Heartbeat(ctx, "alive", domain.WorkerBusy, 1)
+	db.Heartbeat(ctx, "alive", domain.HeartbeatInfo{Status: domain.WorkerBusy, ActiveJobs: 1})
 	changed, _ := db.MarkStaleWorkers(ctx, future, 3*time.Second, 6*time.Second)
 	if len(changed) != 2 { // both look stale relative to `future`
 		t.Fatalf("changed = %v", changed)
@@ -305,7 +305,7 @@ func TestRecoverableJobsAndWorkerHealth(t *testing.T) {
 	if len(rec) != 3 {
 		t.Fatalf("after OFFLINE all three are recoverable, got %v", names(rec))
 	}
-	if err := db.Heartbeat(ctx, "alive", domain.WorkerIdle, 0); err != nil {
+	if err := db.Heartbeat(ctx, "alive", domain.HeartbeatInfo{Status: domain.WorkerIdle}); err != nil {
 		t.Fatal(err)
 	}
 	w, _ := db.GetWorker(ctx, "alive")
@@ -325,7 +325,7 @@ func TestRecoverableJobsAndWorkerHealth(t *testing.T) {
 	if n, _ := db.MarkModeOffline(ctx, "embedded", "restart"); n != 1 { // only "alive" is live
 		t.Fatalf("MarkModeOffline = %d", n)
 	}
-	if err := db.Heartbeat(ctx, "nobody", domain.WorkerIdle, 0); !errors.Is(err, domain.ErrNotFound) {
+	if err := db.Heartbeat(ctx, "nobody", domain.HeartbeatInfo{Status: domain.WorkerIdle}); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("heartbeat unknown err = %v", err)
 	}
 }

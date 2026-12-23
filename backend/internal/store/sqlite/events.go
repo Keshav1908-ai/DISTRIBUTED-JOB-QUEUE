@@ -79,6 +79,10 @@ func (db *DB) ListEvents(ctx context.Context, f store.EventFilter) ([]domain.Eve
 		conds = append(conds, "created_at < ?")
 		args = append(args, ms(*f.Until))
 	}
+	if f.AfterID > 0 {
+		conds = append(conds, "id > ?")
+		args = append(args, f.AfterID)
+	}
 	if f.BeforeID > 0 {
 		conds = append(conds, "id < ?")
 		args = append(args, f.BeforeID)

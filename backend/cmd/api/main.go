@@ -22,8 +22,11 @@ import (
 	"queueflow/internal/handlers"
 	"queueflow/internal/jobs"
 	"queueflow/internal/logging"
+	"queueflow/internal/metrics"
 	"queueflow/internal/queues"
+	"queueflow/internal/scheduler"
 	"queueflow/internal/store/sqlite"
+	"queueflow/internal/stream"
 	"queueflow/internal/worker"
 )
 
@@ -48,7 +51,7 @@ func run() error {
 	defer stop()
 
 	openCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	db, err := sqlite.Open(openCtx, cfg.DBPath, sqlite.Options{})
+	db, err := sqlite.Open(openCtx, cfg.DBPath, sqlite.Options{MaxPending: cfg.MaxPending})
 	cancel()
 	if err != nil {
 		return err
@@ -73,6 +76,16 @@ func run() error {
 	queueSvc := queues.NewService(db, log)
 	queueSvc.SetObserver(eng.QueueChanged)
 
+	// Cron schedules and the metrics sampler run as engine loops.
+	cron := scheduler.NewCronScheduler(db, jobSvc, log)
+	eng.AddLoop("scheduler", cfg.SchedulerTick, func(ctx context.Context) error {
+		_, err := cron.Tick(ctx, time.Now())
+		return err
+	})
+	collector := metrics.New(db, eng.Dispatcher().Stats)
+	collector.SetRetention(cfg.MetricsRetention)
+	eng.AddLoop("metrics-sampler", cfg.MetricsInterval, collector.Sample)
+
 	startCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	err = eng.Start(startCtx)
 	cancel()
@@ -80,8 +93,16 @@ func run() error {
 		return err
 	}
 
-	srv := api.New(api.Deps{Store: db, Jobs: jobSvc, Queues: queueSvc, Engine: eng, Log: log}, api.Options{
+	var srv *api.Server
+	hub := stream.New(stream.Config{}, db, func(ctx context.Context) (any, error) { return srv.Snapshot(ctx) }, log)
+	hubCtx, stopHub := context.WithCancel(context.Background())
+	defer stopHub()
+	go hub.Run(hubCtx)
+
+	srv = api.New(api.Deps{Store: db, Jobs: jobSvc, Queues: queueSvc, Engine: eng, Log: log,
+		Schedules: scheduler.NewService(db, cfg.MaxPayloadBytes, log), Metrics: collector, Hub: hub}, api.Options{
 		CORSOrigins: cfg.CORSOrigins, MaxPayloadBytes: cfg.MaxPayloadBytes, HandlerTypes: reg.Types(),
+		RateLimit: cfg.APIRateLimit, RateBurst: cfg.APIRateBurst,
 	})
 
 	httpSrv := &http.Server{
@@ -123,6 +144,7 @@ func run() error {
 	if err := httpSrv.Shutdown(shutCtx); err != nil {
 		log.Error("http shutdown", "error", err)
 	}
+	stopHub()
 	eng.Stop(shutCtx)
 	log.Info("shutdown complete")
 	return nil

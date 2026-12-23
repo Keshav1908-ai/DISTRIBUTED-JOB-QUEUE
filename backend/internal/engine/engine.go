@@ -77,6 +77,21 @@ type Engine struct {
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
 	started time.Time
+	extra   []loopSpec
+}
+
+type loopSpec struct {
+	name  string
+	every time.Duration
+	fn    func(context.Context) error
+}
+
+// AddLoop registers an extra control-plane loop (cron scheduler, metrics
+// sampler) that runs with the engine's lifecycle. Call before Start.
+func (e *Engine) AddLoop(name string, every time.Duration, fn func(context.Context) error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.extra = append(e.extra, loopSpec{name, every, fn})
 }
 
 func New(cfg Config, st store.Store, reg *worker.Registry, log *slog.Logger) *Engine {
@@ -142,6 +157,9 @@ func (e *Engine) Start(ctx context.Context) error {
 	e.loop(loopCtx, "promoter", e.cfg.PromoteInterval, e.promote)
 	e.loop(loopCtx, "reaper", e.cfg.ReapInterval, e.reap)
 	e.loop(loopCtx, "reconcile", e.cfg.ReconcileInterval, e.reconcile)
+	for _, l := range e.extra {
+		e.loop(loopCtx, l.name, l.every, l.fn)
+	}
 	if e.pool != nil {
 		e.pool.Start()
 	}

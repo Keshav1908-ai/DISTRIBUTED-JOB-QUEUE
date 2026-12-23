@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -17,7 +18,7 @@ const jobColumns = `j.id, j.queue_id, q.name, j.name, j.job_type, j.payload, j.p
 	j.max_attempts, j.attempts, j.timeout_seconds, j.retry_strategy, j.retry_base_delay_ms, j.dead_letter,
 	j.idempotency_key, j.request_hash, j.run_at, j.created_at, j.updated_at, j.started_at, j.completed_at,
 	j.worker_id, j.lease_token, j.lease_expires_at, j.cancel_requested, j.last_error, j.result,
-	j.replay_of, j.schedule_id`
+	j.replay_of, j.schedule_id, j.attempt_budget, j.enqueued_at`
 
 const jobFrom = ` FROM jobs j JOIN queues q ON q.id = j.queue_id `
 
@@ -32,12 +33,13 @@ func scanJob(s scanner) (*domain.Job, error) {
 		runAt, createdAt, updatedAt             int64
 		started, completed, leaseExp            sql.NullInt64
 		deadLetter, cancelReq                   int
+		enqueued                                sql.NullInt64
 	)
 	err := s.Scan(&j.ID, &j.QueueID, &j.QueueName, &j.Name, &j.Type, &payload, &j.Priority, &j.Status,
 		&j.MaxAttempts, &j.Attempts, &j.TimeoutSeconds, &j.RetryStrategy, &j.RetryBaseDelayMs, &deadLetter,
 		&idem, &j.RequestHash, &runAt, &createdAt, &updatedAt, &started, &completed,
 		&workerID, &lease, &leaseExp, &cancelReq, &j.LastError, &result,
-		&replay, &schedule)
+		&replay, &schedule, &j.AttemptBudget, &enqueued)
 	if err != nil {
 		return nil, err
 	}
@@ -58,6 +60,10 @@ func scanJob(s scanner) (*domain.Job, error) {
 	j.StartedAt = fromNullMs(started)
 	j.CompletedAt = fromNullMs(completed)
 	j.LeaseExpiresAt = fromNullMs(leaseExp)
+	j.EnqueuedAt = j.RunAt
+	if enqueued.Valid {
+		j.EnqueuedAt = fromMs(enqueued.Int64)
+	}
 	return &j, nil
 }
 
@@ -102,15 +108,18 @@ func (db *DB) CreateJob(ctx context.Context, job *domain.Job, events []domain.Ev
 			}
 		}
 
+		if err := db.admit(ctx, tx, job.QueueID); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO jobs (
 			id, queue_id, name, job_type, payload, priority, status, max_attempts, attempts, timeout_seconds,
 			retry_strategy, retry_base_delay_ms, dead_letter, idempotency_key, request_hash, run_at,
-			created_at, updated_at, replay_of, schedule_id, attempt_budget
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			created_at, updated_at, replay_of, schedule_id, attempt_budget, enqueued_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			job.ID, job.QueueID, job.Name, job.Type, string(job.Payload), int(job.Priority), job.Status,
 			job.MaxAttempts, job.TimeoutSeconds, job.RetryStrategy, job.RetryBaseDelayMs, boolInt(job.DeadLetter),
 			nullStr(job.IdempotencyKey), job.RequestHash, ms(job.RunAt), ms(job.CreatedAt), ms(job.UpdatedAt),
-			nullStr(job.ReplayOf), nullStr(job.ScheduleID), job.MaxAttempts)
+			nullStr(job.ReplayOf), nullStr(job.ScheduleID), job.MaxAttempts, ms(job.RunAt))
 		if err != nil {
 			if isConstraint(err, "FOREIGN KEY") {
 				return domain.Invalid("queue", "queue %s does not exist", job.QueueID)
@@ -255,6 +264,10 @@ func jobWhere(f store.JobFilter) (string, []any) {
 		conds = append(conds, "j.worker_id = ?")
 		args = append(args, f.WorkerID)
 	}
+	if f.ScheduleID != "" {
+		conds = append(conds, "j.schedule_id = ?")
+		args = append(args, f.ScheduleID)
+	}
 	if s := strings.TrimSpace(f.Search); s != "" {
 		conds = append(conds, `(j.id LIKE ? ESCAPE '\' OR j.name LIKE ? ESCAPE '\')`)
 		esc := likeEscape(s)
@@ -281,28 +294,7 @@ func (db *DB) ListAttempts(ctx context.Context, jobID string) ([]domain.Attempt,
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := []domain.Attempt{}
-	for rows.Next() {
-		var (
-			a        domain.Attempt
-			started  int64
-			finished sql.NullInt64
-			dur      sql.NullInt64
-		)
-		if err := rows.Scan(&a.ID, &a.JobID, &a.Number, &a.WorkerID, &a.Status, &started,
-			&finished, &dur, &a.ErrorMessage, &a.ErrorStack); err != nil {
-			return nil, err
-		}
-		a.StartedAt = fromMs(started)
-		a.FinishedAt = fromNullMs(finished)
-		if dur.Valid {
-			d := dur.Int64
-			a.DurationMs = &d
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	return scanAttempts(rows)
 }
 
 func (db *DB) CountByStatus(ctx context.Context, queueID string) (map[domain.Status]int, error) {
@@ -350,4 +342,198 @@ func likeEscape(s string) string {
 func isConstraint(err error, kind string) bool {
 	return err != nil && strings.Contains(err.Error(), "constraint failed") &&
 		strings.Contains(strings.ToUpper(err.Error()), kind)
+}
+
+// admit enforces admission control inside the write transaction, so the
+// depth check and the insert are atomic (no overshoot under concurrency).
+func (db *DB) admit(ctx context.Context, tx *sql.Tx, queueID string) error {
+	var maxDepth int
+	err := tx.QueryRowContext(ctx, `SELECT max_depth FROM queues WHERE id = ?`, queueID).Scan(&maxDepth)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Invalid("queue", "queue %s does not exist", queueID)
+	}
+	if err != nil {
+		return err
+	}
+	if maxDepth > 0 {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs
+			WHERE queue_id = ? AND status IN ('QUEUED', 'SCHEDULED', 'RETRYING')`, queueID).Scan(&n); err != nil {
+			return err
+		}
+		if n >= maxDepth {
+			return fmt.Errorf("%w: queue has %d pending jobs (max_depth %d)", domain.ErrBackpressure, n, maxDepth)
+		}
+	}
+	if db.maxPending > 0 {
+		var n int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs
+			WHERE status IN ('QUEUED', 'SCHEDULED', 'RETRYING')`).Scan(&n); err != nil {
+			return err
+		}
+		if n >= db.maxPending {
+			return fmt.Errorf("%w: system has %d pending jobs (limit %d)", domain.ErrBackpressure, n, db.maxPending)
+		}
+	}
+	return nil
+}
+
+func (db *DB) LastAttempts(ctx context.Context, jobIDs []string) (map[string]domain.Attempt, error) {
+	out := map[string]domain.Attempt{}
+	for start := 0; start < len(jobIDs); start += 500 {
+		chunk := jobIDs[start:min(start+500, len(jobIDs))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := db.r.QueryContext(ctx, `SELECT a.id, a.job_id, a.attempt_number, a.worker_id, a.status, a.started_at,
+				a.finished_at, a.duration_ms, a.error_message, a.error_stack
+			FROM job_attempts a
+			JOIN (SELECT job_id, MAX(attempt_number) AS n FROM job_attempts
+			      WHERE job_id IN (`+placeholders(len(chunk))+`) GROUP BY job_id) m
+			  ON m.job_id = a.job_id AND m.n = a.attempt_number`, args...)
+		if err != nil {
+			return nil, err
+		}
+		list, err := scanAttempts(rows)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range list {
+			out[a.JobID] = a
+		}
+	}
+	return out, nil
+}
+
+func scanAttempts(rows *sql.Rows) ([]domain.Attempt, error) {
+	defer rows.Close()
+	out := []domain.Attempt{}
+	for rows.Next() {
+		var (
+			a        domain.Attempt
+			started  int64
+			finished sql.NullInt64
+			dur      sql.NullInt64
+		)
+		if err := rows.Scan(&a.ID, &a.JobID, &a.Number, &a.WorkerID, &a.Status, &started,
+			&finished, &dur, &a.ErrorMessage, &a.ErrorStack); err != nil {
+			return nil, err
+		}
+		a.StartedAt = fromMs(started)
+		a.FinishedAt = fromNullMs(finished)
+		if dur.Valid {
+			d := dur.Int64
+			a.DurationMs = &d
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (db *DB) RetryJob(ctx context.Context, id string, ev domain.Event) (*domain.Job, error) {
+	var out *domain.Job
+	err := db.tx(ctx, func(tx *sql.Tx) error {
+		cur, err := getJob(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if cur.Status != domain.StatusFailed && cur.Status != domain.StatusDeadLetter {
+			return &domain.ConflictError{Resource: "job", ID: id, Current: string(cur.Status),
+				Reason: "only FAILED or DEAD_LETTER jobs can be retried"}
+		}
+		now := ms(db.now())
+		res, err := tx.ExecContext(ctx, `UPDATE jobs SET status = 'QUEUED', max_attempts = attempts + attempt_budget,
+				run_at = ?, enqueued_at = ?, completed_at = NULL, updated_at = ?, cancel_requested = 0
+			WHERE id = ? AND status = ?`, now, now, now, id, cur.Status)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return &domain.ConflictError{Resource: "job", ID: id, Current: string(cur.Status), Reason: "changed concurrently"}
+		}
+		out, err = getJob(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		ev.JobID, ev.QueueID = id, cur.QueueID
+		if ev.Type == "" {
+			ev.Type = "job.retried"
+		}
+		if ev.Message == "" {
+			ev.Message = fmt.Sprintf("Job %s manually retried from %s; %d more attempt(s) granted",
+				id, cur.Status, out.MaxAttempts-out.Attempts)
+		}
+		_, err = insertEvent(ctx, tx, ev, db.now())
+		return err
+	})
+	return out, err
+}
+
+func (db *DB) DeleteJob(ctx context.Context, id string, ev domain.Event) error {
+	return db.tx(ctx, func(tx *sql.Tx) error {
+		cur, err := getJob(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !cur.Status.Terminal() {
+			return &domain.ConflictError{Resource: "job", ID: id, Current: string(cur.Status),
+				Reason: "only finished jobs can be deleted; cancel it first"}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id = ? AND status = ?`, id, cur.Status); err != nil {
+			return err
+		}
+		// The job's own timeline is deleted with it, so the deletion is
+		// recorded as a system event that keeps the ID in its metadata.
+		ev.QueueID = cur.QueueID
+		ev.Metadata = mustMeta(map[string]any{"job_id": id, "name": cur.Name, "status": cur.Status})
+		if ev.Type == "" {
+			ev.Type = "job.deleted"
+		}
+		if ev.Message == "" {
+			ev.Message = fmt.Sprintf("Job %s (%s, %s) deleted", id, cur.Name, cur.Status)
+		}
+		_, err = insertEvent(ctx, tx, ev, db.now())
+		return err
+	})
+}
+
+func (db *DB) ListWorkerAttempts(ctx context.Context, workerID string, limit int) ([]store.WorkerAttempt, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := db.r.QueryContext(ctx, `SELECT a.id, a.job_id, a.attempt_number, a.worker_id, a.status, a.started_at,
+			a.finished_at, a.duration_ms, a.error_message, '', j.name, j.job_type, q.name
+		FROM job_attempts a JOIN jobs j ON j.id = a.job_id JOIN queues q ON q.id = j.queue_id
+		WHERE a.worker_id = ? ORDER BY a.started_at DESC, a.id DESC LIMIT ?`, workerID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []store.WorkerAttempt{}
+	for rows.Next() {
+		var (
+			w        store.WorkerAttempt
+			started  int64
+			finished sql.NullInt64
+			dur      sql.NullInt64
+		)
+		if err := rows.Scan(&w.ID, &w.JobID, &w.Number, &w.WorkerID, &w.Status, &started, &finished, &dur,
+			&w.ErrorMessage, &w.ErrorStack, &w.JobName, &w.JobType, &w.Queue); err != nil {
+			return nil, err
+		}
+		w.StartedAt = fromMs(started)
+		w.FinishedAt = fromNullMs(finished)
+		if dur.Valid {
+			d := dur.Int64
+			w.DurationMs = &d
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func mustMeta(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
 }

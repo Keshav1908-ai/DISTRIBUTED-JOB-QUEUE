@@ -35,10 +35,11 @@ var migrationFS embed.FS
 
 // DB is the SQLite-backed store.
 type DB struct {
-	w    *sql.DB
-	r    *sql.DB
-	path string
-	now  func() time.Time
+	w          *sql.DB
+	r          *sql.DB
+	path       string
+	now        func() time.Time
+	maxPending int
 }
 
 var _ store.Store = (*DB)(nil)
@@ -46,6 +47,9 @@ var _ store.Store = (*DB)(nil)
 // Options tune Open. Zero values are sensible defaults.
 type Options struct {
 	ReadConns int
+	// MaxPending rejects new jobs once this many are pending system-wide
+	// (0 = unlimited). Per-queue limits come from queues.max_depth.
+	MaxPending int
 	// Now overrides the clock (tests).
 	Now func() time.Time
 }
@@ -93,7 +97,7 @@ func Open(ctx context.Context, path string, opt Options) (*DB, error) {
 	r.SetMaxOpenConns(n)
 	r.SetMaxIdleConns(n)
 
-	db := &DB{w: w, r: r, path: abs, now: opt.Now}
+	db := &DB{w: w, r: r, path: abs, now: opt.Now, maxPending: opt.MaxPending}
 	if db.now == nil {
 		db.now = time.Now
 	}
@@ -112,6 +116,26 @@ func (db *DB) Ping(ctx context.Context) error {
 		return err
 	}
 	return db.r.PingContext(ctx)
+}
+
+// Stall holds the single writer connection for d, blocking every write in
+// the system. It is a chaos tool: it simulates a storage outage so the
+// dashboard can show latency, backpressure and recovery. Capped at 15s.
+func (db *DB) Stall(ctx context.Context, d time.Duration) error {
+	if d <= 0 || d > 15*time.Second {
+		return fmt.Errorf("stall duration must be in (0, 15s]")
+	}
+	tx, err := db.w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	t := time.NewTimer(d)
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+		t.Stop()
+	}
+	return tx.Rollback()
 }
 
 func (db *DB) Close() error {

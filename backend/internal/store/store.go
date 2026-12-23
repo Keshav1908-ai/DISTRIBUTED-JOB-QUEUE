@@ -31,6 +31,16 @@ type JobRepository interface {
 	// records ev in the same transaction.
 	TransitionJob(ctx context.Context, id string, to domain.Status, ev domain.Event) (*domain.Job, error)
 	ListAttempts(ctx context.Context, jobID string) ([]domain.Attempt, error)
+	// LastAttempts returns the most recent attempt of each given job.
+	LastAttempts(ctx context.Context, jobIDs []string) (map[string]domain.Attempt, error)
+	// RetryJob re-queues a FAILED or DEAD_LETTER job and grants it another
+	// attempt budget. Attempt history is kept.
+	RetryJob(ctx context.Context, id string, ev domain.Event) (*domain.Job, error)
+	// DeleteJob removes a job that is not active (with its attempts and
+	// timeline); active jobs must be cancelled first.
+	DeleteJob(ctx context.Context, id string, ev domain.Event) error
+	// ListWorkerAttempts is a worker's execution history (newest first).
+	ListWorkerAttempts(ctx context.Context, workerID string, limit int) ([]WorkerAttempt, error)
 	// CountByStatus counts jobs per status; queueID "" means all queues.
 	CountByStatus(ctx context.Context, queueID string) (map[domain.Status]int, error)
 }
@@ -114,7 +124,7 @@ type WorkerRegistry interface {
 	RegisterWorker(ctx context.Context, w *domain.Worker) error
 	// Heartbeat refreshes liveness; a worker previously marked DEGRADED or
 	// OFFLINE is revived (its old jobs have been recovered meanwhile).
-	Heartbeat(ctx context.Context, id string, status domain.WorkerStatus, active int) error
+	Heartbeat(ctx context.Context, id string, hb domain.HeartbeatInfo) error
 	DeregisterWorker(ctx context.Context, id string, reason string) error
 	GetWorker(ctx context.Context, id string) (*domain.Worker, error)
 	ListWorkers(ctx context.Context, includeOffline bool) ([]domain.Worker, error)
@@ -126,6 +136,136 @@ type WorkerRegistry interface {
 	MarkModeOffline(ctx context.Context, mode, reason string) (int, error)
 }
 
+// ScheduleRepository persists recurring job definitions.
+type ScheduleRepository interface {
+	CreateSchedule(ctx context.Context, s *domain.Schedule, ev domain.Event) (*domain.Schedule, error)
+	GetSchedule(ctx context.Context, idOrName string) (*domain.Schedule, error)
+	ListSchedules(ctx context.Context) ([]domain.Schedule, error)
+	UpdateSchedule(ctx context.Context, id string, p SchedulePatch, ev domain.Event) (*domain.Schedule, error)
+	DeleteSchedule(ctx context.Context, id string, ev domain.Event) error
+	// DueSchedules lists enabled schedules with next_run_at <= now.
+	DueSchedules(ctx context.Context, now time.Time, limit int) ([]domain.Schedule, error)
+	// AdvanceSchedule records a firing and moves next_run_at forward. It is
+	// a compare-and-set on the expected next_run_at so a firing is recorded
+	// once even if two schedulers race. Returns false if it lost.
+	AdvanceSchedule(ctx context.Context, f ScheduleFiring) (bool, error)
+}
+
+// SchedulePatch: nil fields are unchanged. NextRunAt is recomputed by the
+// caller whenever the expression, timezone or enabled flag changes.
+type SchedulePatch struct {
+	JobType        *string
+	QueueID        *string
+	Payload        []byte
+	Priority       *domain.Priority
+	MaxAttempts    *int
+	TimeoutSeconds *int
+	CronExpression *string
+	Timezone       *string
+	Enabled        *bool
+	NextRunAt      **time.Time
+}
+
+type ScheduleFiring struct {
+	ScheduleID   string
+	ExpectedNext time.Time
+	Next         *time.Time
+	FiredAt      time.Time
+	JobID        string
+	Error        string
+}
+
+// MetricsRepository exposes the raw read models analytics are computed from.
+type MetricsRepository interface {
+	// FinishedAttempts in [from, to) joined with job attributes.
+	FinishedAttempts(ctx context.Context, from, to time.Time, f MetricsFilter, limit int) ([]AttemptRow, error)
+	// FirstAttemptWaits returns queue wait (ms) of first attempts started in range.
+	FirstAttemptWaits(ctx context.Context, from, to time.Time, f MetricsFilter, limit int) ([]WaitRow, error)
+	// CreatedJobs in [from, to).
+	CreatedJobs(ctx context.Context, from, to time.Time, f MetricsFilter, limit int) ([]CreatedRow, error)
+	// DeadLetterFacts summarises current DLQ contents.
+	DeadLetterFacts(ctx context.Context, limit int) ([]DeadLetterFact, error)
+	// DurationHistogram counts successful attempts with duration <= each bound (ms), all time.
+	DurationHistogram(ctx context.Context, boundsMs []int64) (counts []int64, sumMs int64, total int64, err error)
+	AttemptTotals(ctx context.Context) (map[domain.AttemptStatus]int64, error)
+	WriteSamples(ctx context.Context, ts time.Time, queues []MetricSample, workers []WorkerSample, retain time.Duration) error
+	MetricSamples(ctx context.Context, queueID string, from, to time.Time) ([]MetricSample, error)
+	WorkerSamples(ctx context.Context, workerID string, from, to time.Time) ([]WorkerSample, error)
+}
+
+type MetricsFilter struct {
+	QueueID  string
+	Type     string
+	WorkerID string
+}
+
+type AttemptRow struct {
+	JobID      string
+	Attempt    int
+	WorkerID   string
+	Status     domain.AttemptStatus
+	StartedAt  time.Time
+	FinishedAt time.Time
+	DurationMs int64
+	Type       string
+	QueueID    string
+	Priority   domain.Priority
+	Error      string
+}
+
+type WaitRow struct {
+	StartedAt time.Time
+	WaitMs    int64
+	Priority  domain.Priority
+}
+
+type CreatedRow struct {
+	CreatedAt time.Time
+	Priority  domain.Priority
+	Type      string
+	QueueID   string
+	Status    domain.Status
+}
+
+type DeadLetterFact struct {
+	JobID         string
+	Type          string
+	QueueID       string
+	Attempts      int
+	MaxAttempts   int
+	LastError     string
+	AttemptStatus domain.AttemptStatus
+}
+
+type MetricSample struct {
+	Time         time.Time `json:"time"`
+	QueueID      string    `json:"queue_id"`
+	Pending      int       `json:"pending"`
+	Processing   int       `json:"processing"`
+	WorkersTotal int       `json:"workers_total"`
+	WorkersBusy  int       `json:"workers_busy"`
+	SlotsTotal   int       `json:"slots_total"`
+	SlotsBusy    int       `json:"slots_busy"`
+}
+
+type WorkerSample struct {
+	Time        time.Time           `json:"time"`
+	WorkerID    string              `json:"worker_id"`
+	Status      domain.WorkerStatus `json:"status"`
+	ActiveJobs  int                 `json:"active_jobs"`
+	Concurrency int                 `json:"concurrency"`
+	CPUPercent  float64             `json:"cpu_percent"`
+	MemBytes    int64               `json:"mem_bytes"`
+}
+
+// WorkerAttempt is an attempt row enriched with the job it belonged to.
+type WorkerAttempt struct {
+	domain.Attempt
+	JobName string `json:"job_name"`
+	JobType string `json:"job_type"`
+	Queue   string `json:"queue"`
+}
+
 // Store bundles all repositories plus lifecycle hooks.
 type Store interface {
 	JobRepository
@@ -133,6 +273,8 @@ type Store interface {
 	EventRepository
 	LeaseRepository
 	WorkerRegistry
+	ScheduleRepository
+	MetricsRepository
 	Ping(ctx context.Context) error
 	Close() error
 }
@@ -156,6 +298,7 @@ type JobFilter struct {
 	QueueID    string
 	Type       string
 	WorkerID   string
+	ScheduleID string
 	// Search matches a job ID prefix or a substring of the name.
 	Search        string
 	CreatedAfter  *time.Time
@@ -196,7 +339,9 @@ type EventFilter struct {
 	Until      *time.Time
 	// BeforeID pages backwards from an event ID (keyset pagination).
 	BeforeID int64
-	Limit    int
+	// AfterID returns events newer than this ID (live tailing).
+	AfterID int64
+	Limit   int
 	// Ascending returns oldest first (used for job timelines).
 	Ascending bool
 }

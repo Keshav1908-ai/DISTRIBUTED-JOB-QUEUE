@@ -34,6 +34,9 @@ func (s *Server) fail(c *gin.Context, err error) {
 	case errors.As(err, &ve):
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": apiError{
 			Code: "validation_error", Message: ve.Message, Field: ve.Field, RequestID: requestID(c)}})
+	case errors.Is(err, domain.ErrBackpressure):
+		c.Header("Retry-After", "5")
+		abort(c, http.StatusTooManyRequests, "backpressure", err.Error())
 	case errors.Is(err, domain.ErrNotFound):
 		abort(c, http.StatusNotFound, "not_found", "resource not found")
 	case errors.Is(err, domain.ErrIdempotencyMismatch):

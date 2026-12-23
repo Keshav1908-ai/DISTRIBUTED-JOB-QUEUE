@@ -15,11 +15,42 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
+	"sync/atomic"
 	"time"
 
 	"queueflow/internal/worker"
 )
+
+// Chaos knobs, applied to every demo handler (set from the chaos page).
+var (
+	extraLatencyMs  atomic.Int64
+	failureRateBits atomic.Uint64 // float64 bits, 0..1
+)
+
+// Chaos is the global fault injection applied to demo handlers.
+type Chaos struct {
+	ExtraLatencyMs int     `json:"extra_latency_ms"`
+	FailureRate    float64 `json:"failure_rate"`
+}
+
+func GetChaos() Chaos {
+	return Chaos{ExtraLatencyMs: int(extraLatencyMs.Load()), FailureRate: math.Float64frombits(failureRateBits.Load())}
+}
+
+// SetChaos validates and applies c.
+func SetChaos(c Chaos) error {
+	if c.ExtraLatencyMs < 0 || c.ExtraLatencyMs > 60000 {
+		return fmt.Errorf("extra_latency_ms must be between 0 and 60000")
+	}
+	if c.FailureRate < 0 || c.FailureRate > 1 || math.IsNaN(c.FailureRate) {
+		return fmt.Errorf("failure_rate must be between 0 and 1")
+	}
+	extraLatencyMs.Store(int64(c.ExtraLatencyMs))
+	failureRateBits.Store(math.Float64bits(c.FailureRate))
+	return nil
+}
 
 type params struct {
 	DurationMs   *int    `json:"duration_ms"`
@@ -96,6 +127,8 @@ func simulated(typ string, s spec) worker.Handler {
 		if p.DurationMs != nil {
 			ms = max(0, *p.DurationMs)
 		}
+		chaos := GetChaos()
+		ms += chaos.ExtraLatencyMs
 
 		if p.Panic {
 			var m map[string]int
@@ -110,6 +143,9 @@ func simulated(typ string, s spec) worker.Handler {
 		}
 		if p.Permanent {
 			return nil, worker.Permanent(worker.WithStack(errors.New(msg)))
+		}
+		if chaos.FailureRate > 0 && rand.Float64() < chaos.FailureRate {
+			return nil, worker.WithStack(fmt.Errorf("chaos: injected failure (attempt %d/%d)", ex.Attempt, ex.MaxAttempts))
 		}
 		if p.FailRate > 0 && rand.Float64() < p.FailRate {
 			return nil, worker.WithStack(fmt.Errorf("%s (attempt %d/%d)", msg, ex.Attempt, ex.MaxAttempts))

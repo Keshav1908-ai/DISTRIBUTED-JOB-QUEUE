@@ -16,6 +16,7 @@ import (
 	"queueflow/internal/domain"
 	"queueflow/internal/retry"
 	"queueflow/internal/store"
+	"queueflow/internal/sysstats"
 )
 
 // Causes attached to a running job's context when it is stopped early.
@@ -72,6 +73,7 @@ type Pool struct {
 	reg   *Registry
 	log   *slog.Logger
 	host  string
+	stats *sysstats.Sampler
 
 	hardCtx    context.Context
 	hardCancel context.CancelCauseFunc
@@ -113,7 +115,8 @@ func NewPool(cfg Config, st store.Store, src Source, reg *Registry, log *slog.Lo
 	if host == "" {
 		host = "localhost"
 	}
-	return &Pool{cfg: cfg, store: st, src: src, reg: reg, log: log, host: host, all: map[string]*Worker{}}
+	return &Pool{cfg: cfg, store: st, src: src, reg: reg, log: log, host: host, all: map[string]*Worker{},
+		stats: sysstats.NewSampler()}
 }
 
 // Start launches cfg.Workers workers.
@@ -337,7 +340,9 @@ func (p *Pool) heartbeat(w *Worker, stop <-chan struct{}, done chan<- struct{}) 
 			status = domain.WorkerBusy
 		}
 		ctx, cancel := bg()
-		err := p.store.Heartbeat(ctx, w.ID, status, int(w.running.Load()))
+		rs := p.stats.Read()
+		err := p.store.Heartbeat(ctx, w.ID, domain.HeartbeatInfo{Status: status, ActiveJobs: int(w.running.Load()),
+			CPUPercent: rs.CPUPercent, MemBytes: rs.MemBytes, Goroutines: rs.Goroutines})
 		cancel()
 		if errors.Is(err, domain.ErrNotFound) {
 			ctx, cancel := bg()

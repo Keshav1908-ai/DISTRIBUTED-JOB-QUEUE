@@ -23,14 +23,14 @@ flowchart LR
 
     subgraph API["queueflow api process (go run ./cmd/api)"]
         GIN[Gin REST API ✅<br/>validation · idempotency · CORS]
-        SSE[SSE hub 🔜]
+        SSE[SSE hub ✅<br/>tails events table]
         JS[Job service ✅]
         QS[Queue service ✅]
         DISP[Dispatcher ✅<br/>per-queue priority heaps · aging]
-        SCHED[Scheduler ✅<br/>delayed · retry backoff · cron 🔜]
+        SCHED[Scheduler ✅<br/>delayed · retry backoff · cron]
         POOL[Embedded worker pool ✅<br/>N workers × concurrency]
         MON[Monitor ✅<br/>heartbeats · lease reaper]
-        MET[Metrics collector 🔜]
+        MET[Metrics collector ✅<br/>SQL analytics · sampler · /metrics]
     end
 
     EXT[Standalone worker process ✅<br/>go run ./cmd/worker]
@@ -48,7 +48,9 @@ flowchart LR
     POOL -- "claim CAS · renew · ack (fenced)" --> DB
     EXT -- "claim CAS · renew · ack (fenced)" --> DB
     MON -- "expire leases · mark workers" --> DB
-    POOL & MON & JS -- events --> SSE
+    POOL & MON & JS -- events --> DB
+    DB -- "tail events by id" --> SSE
+    MET -- "aggregate attempts · samples" --> DB
     MET --> GIN
 ```
 
@@ -78,10 +80,11 @@ backend/
     worker       handler contract, pool, sources, heartbeats, leases ✅
     handlers     demo job handlers (email, report, file, AI, failure modes) ✅
     engine       control plane: recovery, promoter, reaper, monitor, reconcile ✅
-    scheduler    Scheduler interface, cron schedules 🔜
+    scheduler    Scheduler interface, cron parser, CronScheduler, schedule service ✅
     retry        backoff policies + retry decision ✅
-    metrics      MetricsCollector interface + in-memory impl 🔜
-    events       SSE broadcast hub 🔜
+    metrics      MetricsCollector: SQL analytics, sampler, Prometheus text ✅
+    stream       SSE hub tailing the events table ✅
+    sysstats     process CPU/memory sampling (no cgo) ✅
 ```
 
 ### Upgrade interfaces
@@ -91,8 +94,8 @@ backend/
 | `store.JobRepository`, `QueueRepository`, `EventRepository` ✅ | SQLite | PostgreSQL (same SQL shape; `SELECT … FOR UPDATE SKIP LOCKED` for claims) |
 | `queue.QueueBackend` ✅ | in-memory heaps, rebuilt from SQLite | Redis sorted sets + Lua claim scripts |
 | `store.WorkerRegistry` ✅, `store.LeaseRepository` ✅ | SQLite `workers` table; fenced lease SQL | Redis keys with TTL |
-| `scheduler.Scheduler` 🔜 (delayed/retry promotion ✅ in `engine`) | in-process ticker over SQLite | leader-elected scheduler |
-| `metrics.MetricsCollector` 🔜 | in-memory histograms + SQL aggregates | Prometheus / OpenTelemetry |
+| `scheduler.Scheduler` ✅ (delayed/retry promotion in `engine`) | in-process ticker over SQLite; CAS on `next_run_at` | leader-elected scheduler |
+| `metrics.MetricsCollector` ✅ | SQL aggregates over `job_attempts` + sampled `metric_samples` | Prometheus / OpenTelemetry, pre-aggregated rollups |
 
 ## 3. Data model
 
@@ -106,7 +109,9 @@ All timestamps are `INTEGER` unix milliseconds UTC. The schema is in
 | `job_attempts` | one row per execution attempt (worker, timings, outcome, error, stack) | `UNIQUE(job_id, attempt_number)` |
 | `events` | append-only log that serves both the per-job timeline and the system event log | `(job_id, id)`, `(created_at)`, `(worker_id, id)` |
 | `workers` | registration, status, counters, last heartbeat | `(status, last_heartbeat)` |
-| `schedules` | cron definitions with next/last run | `(enabled, next_run_at)` |
+| `schedules` | cron definitions with next/last run, fire count, last error | `(enabled, next_run_at)` |
+| `metric_samples` | queue depth / processing / worker-slot time series (`queue_id = '*'` is global) | `PK(queue_id, ts)` |
+| `worker_samples` | per-worker status, active jobs, CPU, memory over time | `PK(worker_id, ts)` |
 
 The SRS lists `job_events`; it is generalised to `events` so the Event Logs page
 and the job timeline read the same records.
@@ -265,11 +270,12 @@ differs, the response is `422 idempotency_mismatch`. A partial unique index
 backs this up. `TestIdempotencyUnderConcurrency` fires 50 concurrent
 submissions with one key and asserts 1 row and 1 creator.
 
-### D12. Backpressure ✅ (partial)
+### D12. Backpressure ✅
 - ✅ per-queue `max_concurrency` and token-bucket `rate_limit_per_sec` at dispatch
 - ✅ bounded dispatcher buffer (`QF_DISPATCH_BUFFER`); overflow stays durable in SQLite and is picked up by reconcile
 - ✅ global worker concurrency (`QF_WORKERS × QF_WORKER_CONCURRENCY`)
-- 🔜 per-queue `max_depth`: submissions get `429` once pending ≥ depth (Phase 4)
+- ✅ per-queue `max_depth` and global `QF_MAX_PENDING`: checked inside the insert transaction (so concurrent submitters cannot overshoot) → `429` + `Retry-After`
+- ✅ per-client-IP API rate limit (token bucket; `X-Forwarded-For` not trusted)
 
 ### D13. Graceful shutdown ✅
 On SIGINT/SIGTERM: stop the HTTP listener ✅ → stop claiming → let in-flight jobs
@@ -296,6 +302,33 @@ deregister workers (`OFFLINE`) → close the DB.
   in the job's timeline. That is the fencing token at work, visible to users.
 - **Simulated crash** (`Pool.Crash`, used by tests and the chaos panel) stops
   heartbeats, acks and releases at once, exactly like a killed process.
+
+### Implementation notes (Phase 4)
+- **The events table is the bus.** The SSE hub tails `events` by
+  autoincrement ID rather than subscribing to in-process callbacks. Events
+  written by standalone worker processes therefore reach the dashboard, and
+  `Last-Event-ID` resumption is just `WHERE id > ?`. The hub's cursor never
+  skips past events once a client is subscribed. A subscriber that can't
+  take a batch within 200 ms is dropped and backfills on reconnect, so one
+  slow tab can't stall the rest.
+- **Cron firing is exactly-once-recorded.** `CronScheduler.Tick` submits the
+  job with the idempotency key `schedule:<id>:<window-ms>`, then advances
+  `next_run_at` with a compare-and-set on the value it read. Two schedulers,
+  or a crash between the two steps, cannot produce a second job for the
+  same window. Missed windows after downtime collapse into a single
+  catch-up firing.
+- **Analytics are computed, not stored.** Throughput, latency percentiles,
+  wait times and failure breakdowns are computed from `job_attempts` with
+  bounded scans (≤ 50k rows, flagged `truncated`). Only gauges that can't
+  be reconstructed later (queue depth, worker utilisation, CPU and memory)
+  are sampled into time-series tables every 10 s and pruned after 7 days.
+- **Failure categories come from facts.** They are derived from the attempt
+  outcome (`TIMED_OUT`, `ABANDONED`) and the exact messages the pool and
+  reaper write. Free text from handlers is never pattern-matched, so a
+  handler error that says "timed out" is not counted as a timeout.
+- **Chaos knobs are global atomics** read by the demo handlers. A DB stall
+  holds the single writer connection, which the dashboard shows as write
+  latency followed by recovery.
 
 ## 6. Sequence diagrams
 

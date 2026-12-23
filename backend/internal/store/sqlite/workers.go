@@ -11,7 +11,7 @@ import (
 )
 
 const workerColumns = `id, hostname, pid, mode, status, concurrency, active_jobs, jobs_completed, jobs_failed,
-	last_heartbeat, started_at, stopped_at`
+	last_heartbeat, started_at, stopped_at, cpu_percent, mem_bytes, goroutines`
 
 func scanWorker(s scanner) (*domain.Worker, error) {
 	var (
@@ -20,7 +20,7 @@ func scanWorker(s scanner) (*domain.Worker, error) {
 		stopped     sql.NullInt64
 	)
 	if err := s.Scan(&w.ID, &w.Hostname, &w.PID, &w.Mode, &w.Status, &w.Concurrency, &w.ActiveJobs,
-		&w.JobsCompleted, &w.JobsFailed, &hb, &started, &stopped); err != nil {
+		&w.JobsCompleted, &w.JobsFailed, &hb, &started, &stopped, &w.CPUPercent, &w.MemBytes, &w.Goroutines); err != nil {
 		return nil, err
 	}
 	w.LastHeartbeat, w.StartedAt, w.StoppedAt = fromMs(hb), fromMs(started), fromNullMs(stopped)
@@ -31,7 +31,7 @@ func (db *DB) RegisterWorker(ctx context.Context, w *domain.Worker) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
 		now := db.now()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO workers (`+workerColumns+`)
-			VALUES (?, ?, ?, ?, 'ONLINE', ?, 0, 0, 0, ?, ?, NULL)
+			VALUES (?, ?, ?, ?, 'ONLINE', ?, 0, 0, 0, ?, ?, NULL, 0, 0, 0)
 			ON CONFLICT (id) DO UPDATE SET hostname = excluded.hostname, pid = excluded.pid, mode = excluded.mode,
 				status = 'ONLINE', concurrency = excluded.concurrency, active_jobs = 0,
 				last_heartbeat = excluded.last_heartbeat, started_at = excluded.started_at, stopped_at = NULL`,
@@ -45,7 +45,7 @@ func (db *DB) RegisterWorker(ctx context.Context, w *domain.Worker) error {
 	})
 }
 
-func (db *DB) Heartbeat(ctx context.Context, id string, status domain.WorkerStatus, active int) error {
+func (db *DB) Heartbeat(ctx context.Context, id string, hb domain.HeartbeatInfo) error {
 	return db.tx(ctx, func(tx *sql.Tx) error {
 		var prev domain.WorkerStatus
 		if err := tx.QueryRowContext(ctx, `SELECT status FROM workers WHERE id = ?`, id).Scan(&prev); err != nil {
@@ -55,8 +55,9 @@ func (db *DB) Heartbeat(ctx context.Context, id string, status domain.WorkerStat
 			return err
 		}
 		now := db.now()
-		if _, err := tx.ExecContext(ctx, `UPDATE workers SET last_heartbeat = ?, status = ?, active_jobs = ?, stopped_at = NULL
-			WHERE id = ?`, ms(now), status, active, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE workers SET last_heartbeat = ?, status = ?, active_jobs = ?, stopped_at = NULL,
+				cpu_percent = ?, mem_bytes = ?, goroutines = ?
+			WHERE id = ?`, ms(now), hb.Status, hb.ActiveJobs, hb.CPUPercent, hb.MemBytes, hb.Goroutines, id); err != nil {
 			return err
 		}
 		if prev == domain.WorkerDegraded || prev == domain.WorkerOffline {

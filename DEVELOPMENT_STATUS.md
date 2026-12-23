@@ -9,8 +9,8 @@ _Last updated: 2026-12-23_
 | 1 | Backend foundation & SQLite | ✅ Complete |
 | 2 | Dispatcher (priority + aging) & concurrent worker pool, claim/lease/ack, heartbeats, standalone worker | ✅ Complete |
 | 3 | Retry/backoff, cancellation, timeouts, DLQ, lease reaper, startup recovery, graceful shutdown | ✅ Complete |
-| 4 | Remaining REST endpoints (retry/replay/delete, workers, DLQ, schedules + cron, analytics, worker scaling, chaos actions) + SSE + `max_depth` backpressure | ⏭ Next |
-| 5 | React dashboard (QueueFlow): all pages, live updates, chaos/testing panel | Pending |
+| 4 | Remaining REST endpoints (retry/replay/delete, workers, DLQ, schedules + cron, analytics, worker scaling, chaos actions) + SSE + `max_depth` backpressure | ✅ Complete |
+| 5 | React dashboard (QueueFlow): all pages, live updates, chaos/testing panel | ⏭ Next |
 | 6 | Integration & failure tests, load-test script, benchmark report, docs polish | Pending |
 
 ## Completed modules
@@ -51,16 +51,40 @@ _Last updated: 2026-12-23_
 - **Simulated crash** (`Pool.Crash`) for the chaos panel.
 - `/api/v1/system/status` now includes the live pool, dispatcher stats and handler types.
 
+### Phase 4: APIs, scheduling, observability, live stream
+- **Job actions**: `POST /jobs/:id/retry` re-queues a `FAILED`/`DEAD_LETTER` job with a fresh attempt budget and keeps its history. `POST /jobs/:id/replay` creates a new job (`replay_of`) and leaves the original untouched. `DELETE /jobs/:id` works on terminal jobs only. `POST /jobs/bulk` runs `retry`/`replay`/`cancel`/`delete` on 1–1000 IDs and reports a result per ID.
+- **Dead letter queue**: `/dlq` adds each job's last attempt and a **failure category**. The categories are `timeout`, `worker_lost`, `panic`, `no_handler`, `unrecoverable` (a permanent error skipped the retries) and `retries_exhausted`. Also `/dlq/summary`, detail, retry, replay, delete, and bulk with `"all": true`.
+- **Workers**:
+  - `GET /workers` merges the DB registry with the live pool state (local, retiring, crashed) and reports utilisation.
+  - `/workers/:id` returns the current jobs, `/workers/:id/jobs` the attempt history, and `/workers/:id/metrics` resource samples, throughput and latency.
+  - `PUT /workers/scale` and `POST /workers/:id/crash` act on the embedded pool.
+  - Heartbeats now carry the process CPU %, memory and goroutine count (`internal/sysstats`, no cgo).
+- **Cron scheduler** (`internal/scheduler`):
+  - A 5-field parser supporting names, ranges, steps, lists, `@hourly`/`@daily`/…, and Vixie day-of-month/day-of-week OR semantics.
+  - Timezone- and DST-safe `Next`; human-readable `Describe` ("At 09:00, Monday through Friday"); tzdata embedded.
+  - `CronScheduler.Tick` fires due schedules through the normal submit path. Each firing has the idempotency key `schedule:<id>:<window>` and is recorded by a compare-and-set on `next_run_at`, so two schedulers never double-fire.
+  - After downtime, missed windows fire **once**, not as a burst.
+  - Endpoints: CRUD, enable/disable, `trigger` (run now), `preview` (description plus the next 5 runs), and detail with recent jobs.
+- **Analytics** (`metrics.MetricsCollector`), computed on demand from `job_attempts` with bounded scans:
+  - `overview` (with the previous period for trends), `throughput` (created, completed, failed, retried per bucket), `latency` (p50/p95/p99 execution and queue wait, by type and by priority), `workers` (utilisation timeline), `failures` (by category, type and queue; top normalised errors), `queue-depth` and `priorities`.
+  - Ranges: `5m` to `7d`, about 60 buckets.
+  - A sampler loop writes queue/worker time series every 10 s, kept for 7 days.
+- **Prometheus** `GET /metrics`, cached for 5 s: `queueflow_jobs{status}`, `queue_jobs_pending{queue}`, `queue_jobs_processing{queue}`, `jobs_completed_total`, `jobs_failed_total`, `job_attempts_total{outcome}`, `workers_active`, `workers{status}`, worker slots, the `job_execution_duration_seconds` histogram, dispatcher gauges and uptime.
+- **SSE** `GET /api/v1/stream` (`internal/stream`):
+  - The hub tails the `events` table, so standalone-worker events reach the dashboard too. It sends `event` frames with `id:` set to the event ID, a `stats` snapshot every 2 s, and a ping every 15 s.
+  - `Last-Event-ID` backfill covers up to 500 events. A subscriber that can't take a batch within 200 ms is dropped; its client reconnects and backfills.
+- **Protection**:
+  - Queue `max_depth` and global `QF_MAX_PENDING` are checked inside the insert transaction and return `429` with `Retry-After`.
+  - A per-client-IP token-bucket rate limit on `/api/*` (`QF_API_RATE_LIMIT`, `QF_API_RATE_BURST`). `X-Forwarded-For` is not trusted, so the limit can't be dodged by spoofing it.
+- **Chaos and demo**:
+  - `PUT /chaos/settings` sets extra latency and an injected failure rate for the demo handlers. `POST /chaos/stall-db` holds the SQLite writer for up to 15 s.
+  - `GET /demo/presets` and `POST /demo/workload` provide 10 presets (mixed, failing, long, timeouts, priority, load-test, …). The workload endpoint creates the demo queues on demand.
+- **Engine**: `AddLoop` runs the cron scheduler and the metrics sampler on the engine's lifecycle. The engine stays decoupled from both.
+
 ## Pending modules
 
-- **Phase 4**:
-  - Job endpoints: `POST /jobs/:id/retry`, `/replay`, `DELETE /jobs/:id`.
-  - Workers, DLQ and schedules endpoints, including a cron parser and a `scheduler.Scheduler` interface.
-  - Analytics (throughput, p50/p95/p99 latency, wait time, utilisation) behind `metrics.MetricsCollector`.
-  - Worker scale and crash endpoints, plus a demo workload endpoint.
-  - An SSE stream that tails the `events` table, so it also sees standalone-worker events.
-  - `max_depth` → `429`.
-- **Phase 5**: frontend. **Phase 6**: k6/Go load script, benchmark report, more failure simulations.
+- **Phase 5**: the React dashboard (all pages, SSE live updates, chaos/testing panel, worker scaling UI).
+- **Phase 6**: load-test script, benchmark report, OpenAPI spec, more failure simulations, docs polish.
 
 ## Known issues / limitations
 
@@ -70,10 +94,13 @@ _Last updated: 2026-12-23_
 - A handler that never returns keeps its slot forever, since Go cannot kill goroutines. The attempt is still recorded as timed out and the job retried.
 - When the reaper re-queues a job that a still-running *embedded* slot was holding, the job is re-dispatched by the next reconcile pass (≤5 s) instead of immediately.
 - No authentication (the API binds to `127.0.0.1` by default).
+- Analytics scan at most 50,000 rows per query (`metrics.MaxRows`). Results over that are flagged `truncated: true`. Pre-aggregated rollups would be the next step at higher volumes.
+- The rate limiter and the SSE hub are in-memory and per process, which suits the single-node design.
+- Failure categories of historical attempts are derived from the attempt outcome and the error text the pool writes. A handler's own wording (for example "timed out") is deliberately not trusted.
 
 ## Tests executed
 
-`cd backend && go vet ./... && go test ./...`: all packages pass. The engine and queue suites were repeated 5× without failure.
+`cd backend && go vet ./... && go test ./...`: all packages pass. The stream suite was repeated 12× and the engine/queue suites 5× without failure.
 
 | Package | Highlights |
 |---|---|
@@ -81,9 +108,21 @@ _Last updated: 2026-12-23_
 | `store/sqlite` | migrations; idempotency (50 concurrent submissions → 1 row); CAS (20 claimers → 1 winner); **fencing** (wrong-token renew/finish and double ack rejected); retry, promote and refund history; **`ClaimNext` across two DB handles: 8 claimers, 300 jobs, each claimed exactly once**; pause, concurrency and aging in SQL; cancel (queued, processing, completed); stale-worker detection and recovery; queue lifecycle; event filters |
 | `queue` | strict, aging (a starved low-priority job wins, a fresh one doesn't jump the queue), weighted exact shares (80/40/20/10 of 150), pause/resume wake-up, max concurrency, rate limit timing, dedupe, buffer bound, **32 concurrent poppers × 5,000 jobs, each popped once** |
 | `retry` | SRS delays (2s/4s/8s), cap, overflow, jitter bounds, decision rules |
-| `engine` (integration, real SQLite + workers) | **400 jobs × (4 workers × 8 slots): each executed exactly once**; retry then success with attempt history and stacks; DLQ vs `FAILED`; permanent error, panic and unknown type; timeout and grace period; cancelling running and queued jobs; strict priority order and pause; **worker crash → OFFLINE → recovered → completed by another worker**; **restart recovers a job leased for 1 h immediately**; graceful drain vs release at the deadline; **standalone pollers on separate DB handles: 200 jobs, each executed once**; resize; delayed job never runs early |
-| `api` | endpoints, validation, idempotency, CORS, 200 concurrent HTTP submissions |
+| `engine` (integration, real SQLite + workers) | **400 jobs × (4 workers × 8 slots): each executed exactly once**; retry then success with attempt history and stacks; DLQ vs `FAILED`; permanent error, panic and unknown type; timeout and grace period; cancelling running and queued jobs; strict priority order and pause; **worker crash → OFFLINE → recovered → completed by another worker**; **restart recovers a job leased for 1 h immediately**; graceful drain vs release at the deadline; **standalone pollers on separate DB handles: 200 jobs, each executed once**; resize; delayed job never runs early; **analytics, samples and Prometheus output checked against a real run**; `AddLoop` |
+| `scheduler` | cron parsing, edge cases and DST; due schedule fires once; **3 h of missed per-minute windows → exactly 1 job**; **8 concurrent ticks on 2 DB handles → exactly 1 job**; disabled schedules; validation; timezone-correct next runs |
+| `metrics` | failure classification (handler text is not mistaken for a timeout), range bucketing, percentiles, error-key normalisation |
+| `stream` | tails events and sends stats; `Last-Event-ID` backfill; a slow subscriber is dropped while a fast one keeps its stream |
+| `api` | endpoints, validation, idempotency, CORS, 200 concurrent HTTP submissions; DLQ categories, filters, summary, retry, replay, bulk delete; job bulk ops; schedules CRUD, preview, trigger; **backpressure 429 (global and per-queue)**; **rate limit 429, including spoofed `X-Forwarded-For`**; chaos validation; demo workload; analytics; `/metrics`; **a real SSE connection receiving stats and a live `job.created` event** |
 | `config` | .env parsing incl. inline comments and quotes, precedence, validation |
+
+**Phase 4 live smoke run** (real binary, 3 → 5 embedded workers, 2026-12-23):
+- 320 demo jobs were submitted (`mixed` + `failing`). A per-minute schedule fired twice in about 75 s. The SSE stream delivered 97 events and 2 stats frames in 3 s.
+- One worker was crashed mid-run. After 12.5 s it was declared `OFFLINE`, and its 4 jobs were recovered and completed.
+- During a 1.5 s DB stall, a submission waited and then succeeded (`201`).
+- Final state: 291 `COMPLETED` and 32 `DEAD_LETTER` (21 retries exhausted, 7 unrecoverable, 3 timeouts, 1 panic). Prometheus totals matched the analytics.
+- This run found two bugs, both fixed:
+  - Handler text containing "timed out" was misclassified as a timeout.
+  - A race in the SSE hub's initial cursor could skip events written right after a client subscribed.
 
 **Manual multi-process chaos run** (real binaries, 2026-12-23):
 - Setup: the api ran 2 embedded workers. A separate `cmd/worker` process took 3 of 5 `demo.long_running` jobs. Lease TTL was 6 s and the heartbeat 1 s.
@@ -91,12 +130,8 @@ _Last updated: 2026-12-23_
 - About 4 s later the api marked it `DEGRADED`. When the leases expired, the reaper re-queued all 3 jobs, each with attempt 1 `ABANDONED`. It then declared the worker `OFFLINE`.
 - The embedded workers completed all 3 jobs on attempt 2. All 5 jobs ended `COMPLETED`, and none was lost or executed twice concurrently.
 
-## Next implementation steps (Phase 4)
+## Next implementation steps (Phase 5)
 
-1. Job actions: retry from `FAILED`/`DEAD_LETTER` (grants a new `attempt_budget`), replay (a new job with `replay_of`), and delete (terminal jobs only).
-2. `GET /workers`, `/workers/:id`, `/workers/:id/jobs`, `/workers/:id/metrics`; `PUT /workers/scale`; `POST /workers/:id/crash` (chaos).
-3. DLQ endpoints with failure categorisation; bulk retry and replay.
-4. `scheduler.Scheduler` + cron parser; schedules CRUD with enable/disable; human-readable cron descriptions.
-5. `metrics.MetricsCollector`, analytics endpoints from `job_attempts`, and a Prometheus-format `/metrics`.
-6. SSE `/api/v1/stream` tailing the `events` table, plus periodic stats snapshots.
-7. `max_depth` admission control → `429`; a demo workload endpoint for the testing panel.
+1. Scaffold `frontend/` with Vite, React, TypeScript, Tailwind, shadcn/ui, Recharts, Lucide and Framer Motion. Use a typed API client and an SSE hook (`EventSource` with `Last-Event-ID` resume and dedupe by event ID).
+2. Build the pages: Overview, Jobs (filters, detail drawer with timeline and attempts), Queues, Workers (scale slider, crash button, per-worker metrics), Dead Letter Queue (categories, bulk actions), Schedules (cron builder with live preview), Analytics, Events, and Testing/Chaos (workload presets, chaos knobs, DB stall).
+3. Give every page loading, empty and error states, and handle 429 backpressure and rate-limit responses.

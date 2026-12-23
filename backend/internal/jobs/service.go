@@ -81,16 +81,26 @@ var (
 // transaction, and only then hands it to the dispatcher. It returns the
 // stored job and whether it was newly created (false = idempotent replay).
 func (s *Service) Submit(ctx context.Context, req SubmitRequest) (*domain.Job, bool, error) {
+	return s.submit(ctx, req, nil, "")
+}
+
+func (s *Service) submit(ctx context.Context, req SubmitRequest, mutate func(*domain.Job), origin string) (*domain.Job, bool, error) {
 	now := s.now().UTC()
 	job, err := s.build(ctx, req, now)
 	if err != nil {
 		return nil, false, err
 	}
-
+	if mutate != nil {
+		mutate(job)
+	}
+	msg := fmt.Sprintf("Job %s (%s) submitted to queue %s with %s priority", job.ID, job.Name, job.QueueName, job.Priority)
+	if origin != "" {
+		msg = fmt.Sprintf("Job %s (%s) created by %s in queue %s with %s priority", job.ID, job.Name, origin, job.QueueName, job.Priority)
+	}
 	events := []domain.Event{{
-		Time: now, Component: "api", Type: "job.created",
-		Message:  fmt.Sprintf("Job %s (%s) submitted to queue %s with %s priority", job.ID, job.Name, job.QueueName, job.Priority),
-		Metadata: mustJSON(map[string]any{"priority": job.Priority.String(), "type": job.Type, "max_attempts": job.MaxAttempts}),
+		Time: now, Component: "api", Type: "job.created", Message: msg,
+		Metadata: mustJSON(map[string]any{"priority": job.Priority.String(), "type": job.Type,
+			"max_attempts": job.MaxAttempts, "replay_of": job.ReplayOf, "schedule_id": job.ScheduleID}),
 	}}
 	if job.Status == domain.StatusScheduled {
 		events = append(events, domain.Event{Time: now, Component: "api", Type: "job.scheduled",
@@ -116,6 +126,123 @@ func (s *Service) Submit(ctx context.Context, req SubmitRequest) (*domain.Job, b
 	return stored, created, nil
 }
 
+// SubmitScheduled creates the job for one firing of a schedule. The
+// idempotency key is derived from the schedule and the fire time, so a
+// firing retried after a crash (or raced by two schedulers) yields one job.
+func (s *Service) SubmitScheduled(ctx context.Context, sc *domain.Schedule, fireAt time.Time) (*domain.Job, error) {
+	retries := sc.MaxAttempts - 1
+	timeout := sc.TimeoutSeconds
+	req := SubmitRequest{
+		Name: sc.Name, Type: sc.JobType, Queue: sc.QueueName, Payload: sc.Payload,
+		Priority: sc.Priority.String(), MaxRetries: &retries, Timeout: &timeout,
+		IdempotencyKey: fmt.Sprintf("schedule:%s:%d", sc.ID, fireAt.UnixMilli()),
+	}
+	j, _, err := s.submit(ctx, req, func(j *domain.Job) { j.ScheduleID = sc.ID }, "schedule "+sc.Name)
+	return j, err
+}
+
+// Replay submits a fresh copy of a finished job (new ID, new attempt
+// budget, replay_of = original). The original and its history are untouched.
+func (s *Service) Replay(ctx context.Context, id string) (*domain.Job, error) {
+	orig, err := s.repo.GetJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !orig.Status.Terminal() {
+		return nil, &domain.ConflictError{Resource: "job", ID: id, Current: string(orig.Status),
+			Reason: "only finished jobs can be replayed"}
+	}
+	retries := max(orig.AttemptBudget, 1) - 1
+	timeout := orig.TimeoutSeconds
+	base := orig.RetryBaseDelayMs
+	dl := orig.DeadLetter
+	req := SubmitRequest{
+		Name: orig.Name, Type: orig.Type, Queue: orig.QueueName, Payload: orig.Payload,
+		Priority: orig.Priority.String(), MaxRetries: &retries, Timeout: &timeout,
+		Retry: &RetryPolicy{Strategy: string(orig.RetryStrategy), BaseDelayMs: &base}, DeadLetter: &dl,
+	}
+	j, _, err := s.submit(ctx, req, func(j *domain.Job) { j.ReplayOf = orig.ID }, "replay of "+orig.ID)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.repo.AppendEvent(ctx, domain.Event{Component: "api", Type: "job.replayed", JobID: orig.ID,
+		QueueID: orig.QueueID, Message: fmt.Sprintf("Job %s replayed as new job %s", orig.ID, j.ID)})
+	return j, nil
+}
+
+// Retry re-queues a FAILED or DEAD_LETTER job in place with a new budget.
+func (s *Service) Retry(ctx context.Context, id string) (*domain.Job, error) {
+	j, err := s.repo.RetryJob(ctx, id, domain.Event{Component: "api"})
+	if err != nil {
+		return nil, err
+	}
+	if s.enqueuer != nil {
+		s.enqueuer.Enqueue(j)
+	}
+	s.log.Info("job retried", "job_id", id)
+	return j, nil
+}
+
+// Delete removes a finished job and its history.
+func (s *Service) Delete(ctx context.Context, id string) error {
+	if err := s.repo.DeleteJob(ctx, id, domain.Event{Severity: domain.SeverityWarn, Component: "api"}); err != nil {
+		return err
+	}
+	if s.enqueuer != nil {
+		s.enqueuer.Withdraw(id)
+	}
+	return nil
+}
+
+// BulkResult reports a per-job outcome of a bulk action.
+type BulkResult struct {
+	ID     string `json:"id"`
+	OK     bool   `json:"ok"`
+	NewID  string `json:"new_id,omitempty"`
+	Status string `json:"status,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+// Bulk applies action ("retry", "replay", "cancel", "delete") to each ID.
+func (s *Service) Bulk(ctx context.Context, action string, ids []string) ([]BulkResult, error) {
+	if len(ids) == 0 || len(ids) > 1000 {
+		return nil, domain.Invalid("ids", "provide between 1 and 1000 job IDs")
+	}
+	out := make([]BulkResult, 0, len(ids))
+	for _, id := range ids {
+		r := BulkResult{ID: id}
+		var (
+			j   *domain.Job
+			err error
+		)
+		switch action {
+		case "retry":
+			j, err = s.Retry(ctx, id)
+		case "replay":
+			j, err = s.Replay(ctx, id)
+			if j != nil {
+				r.NewID = j.ID
+			}
+		case "cancel":
+			j, _, err = s.Cancel(ctx, id)
+		case "delete":
+			err = s.Delete(ctx, id)
+		default:
+			return nil, domain.Invalid("action", "must be retry, replay, cancel or delete")
+		}
+		if err != nil {
+			r.Error = err.Error()
+		} else {
+			r.OK = true
+			if j != nil {
+				r.Status = string(j.Status)
+			}
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
 func (s *Service) build(ctx context.Context, req SubmitRequest, now time.Time) (*domain.Job, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -125,11 +252,11 @@ func (s *Service) build(ctx context.Context, req SubmitRequest, now time.Time) (
 		return nil, domain.Invalid("name", "must be at most 200 characters")
 	}
 	typ := strings.TrimSpace(req.Type)
-	if !typeRe.MatchString(typ) {
+	if !ValidType(typ) {
 		return nil, domain.Invalid("type", "must match %s", typeRe.String())
 	}
 
-	payload, err := normalisePayload(req.Payload, s.defaults.MaxPayloadBytes)
+	payload, err := NormalisePayload(req.Payload, s.defaults.MaxPayloadBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -231,9 +358,12 @@ func (s *Service) build(ctx context.Context, req SubmitRequest, now time.Time) (
 	return job, nil
 }
 
-// normalisePayload requires a JSON object (null/absent becomes {}) and stores
-// it compacted.
-func normalisePayload(raw json.RawMessage, maxBytes int) (json.RawMessage, error) {
+// ValidType reports whether t is a legal job type name.
+func ValidType(t string) bool { return typeRe.MatchString(t) }
+
+// NormalisePayload requires a JSON object (null/absent becomes {}) and
+// returns it compacted with sorted keys.
+func NormalisePayload(raw json.RawMessage, maxBytes int) (json.RawMessage, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
 		return json.RawMessage(`{}`), nil

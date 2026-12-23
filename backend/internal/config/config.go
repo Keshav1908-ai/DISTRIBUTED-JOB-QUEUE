@@ -36,6 +36,14 @@ type Config struct {
 	AgingInterval     time.Duration
 	DispatchBuffer    int
 
+	// Protection and observability.
+	MaxPending       int     // 0 = unlimited; above it submissions get 429
+	APIRateLimit     float64 // req/s per client IP; 0 disables
+	APIRateBurst     int
+	SchedulerTick    time.Duration
+	MetricsInterval  time.Duration
+	MetricsRetention time.Duration
+
 	ShutdownTimeout time.Duration
 }
 
@@ -66,6 +74,27 @@ func Load(envFile string) (Config, error) {
 		TimeoutGrace:          duration("QF_TIMEOUT_GRACE", 2*time.Second, &errs),
 		AgingInterval:         duration("QF_AGING_INTERVAL", 15*time.Second, &errs),
 		DispatchBuffer:        integer("QF_DISPATCH_BUFFER", 10000, &errs),
+		MaxPending:            integer("QF_MAX_PENDING", 100000, &errs),
+		APIRateLimit:          float("QF_API_RATE_LIMIT", 500, &errs),
+		APIRateBurst:          integer("QF_API_RATE_BURST", 1000, &errs),
+		SchedulerTick:         duration("QF_SCHEDULER_TICK", time.Second, &errs),
+		MetricsInterval:       duration("QF_METRICS_INTERVAL", 10*time.Second, &errs),
+		MetricsRetention:      duration("QF_METRICS_RETENTION", 7*24*time.Hour, &errs),
+	}
+	if c.MaxPending < 0 {
+		errs = append(errs, "QF_MAX_PENDING must be >= 0")
+	}
+	if c.APIRateLimit < 0 || c.APIRateBurst < 0 {
+		errs = append(errs, "QF_API_RATE_LIMIT and QF_API_RATE_BURST must be >= 0")
+	}
+	if c.SchedulerTick < 100*time.Millisecond || c.SchedulerTick > time.Minute {
+		errs = append(errs, "QF_SCHEDULER_TICK must be between 100ms and 1m")
+	}
+	if c.MetricsInterval < time.Second {
+		errs = append(errs, "QF_METRICS_INTERVAL must be >= 1s")
+	}
+	if c.MetricsRetention < time.Hour {
+		errs = append(errs, "QF_METRICS_RETENTION must be >= 1h")
 	}
 	if c.LeaseTTL < time.Second {
 		errs = append(errs, "QF_LEASE_TTL must be >= 1s")
@@ -185,4 +214,17 @@ func duration(k string, def time.Duration, errs *[]string) time.Duration {
 		return def
 	}
 	return d
+}
+
+func float(k string, def float64, errs *[]string) float64 {
+	v := str(k, "")
+	if v == "" {
+		return def
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		*errs = append(*errs, fmt.Sprintf("%s: not a number: %q", k, v))
+		return def
+	}
+	return f
 }

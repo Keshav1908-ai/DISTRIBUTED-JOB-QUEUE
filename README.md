@@ -7,9 +7,11 @@ cloud services. Persistence is a single SQLite file through a pure-Go driver
 (no CGO). The architecture keeps Redis and PostgreSQL as drop-in upgrades
 behind interfaces.
 
-> **Status:** Phases 1–3 of 6 are complete. The backend executes jobs end to end
-> with priority scheduling, concurrent workers, retries, a DLQ, cancellation,
-> timeouts and crash recovery. The dashboard comes in Phase 5. See
+> **Status:** Phases 1–4 of 6 are complete. The backend is feature complete:
+> priority scheduling, concurrent workers, retries, a DLQ, cancellation,
+> timeouts, crash recovery, cron schedules, analytics, Prometheus metrics, a
+> live SSE stream, backpressure and chaos controls. The dashboard comes in
+> Phase 5. See
 > [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for progress and
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, the
 > concurrency decisions and the sequence diagrams.
@@ -86,7 +88,18 @@ curl  http://127.0.0.1:8080/api/v1/system/status
 | `POST/GET /api/v1/queues`, `GET/PATCH/DELETE /api/v1/queues/:id` | Queue management (`DELETE` refuses active jobs unless `?force=true`; never while any job is processing) |
 | `POST /api/v1/queues/:id/pause` · `/resume` | Pause or resume dispatch |
 | `GET /api/v1/events` | Structured event log (`severity`, `component`, `type`, `job_id`, `worker_id`, `q`, `since`, `until`, `before_id`) |
+| `POST /api/v1/jobs/:id/retry` · `/replay`, `DELETE /api/v1/jobs/:id`, `POST /api/v1/jobs/bulk` | Retry a failed or dead job (fresh attempt budget, history kept); replay as a new job; delete a finished job; bulk `retry`/`replay`/`cancel`/`delete` |
+| `GET /api/v1/dlq` · `/dlq/summary` · `/dlq/:id`, `POST /dlq/:id/retry` · `/replay`, `DELETE /dlq/:id`, `POST /dlq/bulk` | Dead letter queue with failure categories (`timeout`, `worker_lost`, `panic`, `no_handler`, `unrecoverable`, `retries_exhausted`) |
+| `GET /api/v1/workers` · `/workers/:id` · `/jobs` · `/metrics`, `PUT /workers/scale`, `POST /workers/:id/crash` | Worker registry with CPU and memory, execution history and metrics; resize the embedded pool; simulate a crash |
+| `GET/POST /api/v1/schedules`, `GET/PATCH/DELETE /schedules/:id`, `POST /:id/enable` · `/disable` · `/trigger`, `POST /schedules/preview` | Cron schedules (5-field cron, `@daily` etc., IANA timezones) with readable descriptions and next-run previews |
+| `GET /api/v1/analytics/{overview,throughput,latency,workers,failures,queue-depth,priorities}?range=5m…7d` | Dashboard analytics (p50/p95/p99, queue wait, utilisation, failure breakdowns) |
+| `GET /api/v1/stream` | Server-Sent Events: live `event` frames (resumable with `Last-Event-ID`) and `stats` snapshots |
+| `GET/PUT /api/v1/chaos/settings`, `POST /chaos/stall-db`, `GET /demo/presets`, `POST /demo/workload` | Fault injection (extra latency, failure rate, DB writer stall) and demo workload presets |
+| `GET /metrics` | Prometheus text format |
 | `GET /health` · `/ready` · `/api/v1/system/status` | Liveness, readiness, system overview (including the live worker pool and dispatcher state) |
+
+Submissions get `429` with `Retry-After` when a queue's `max_depth` or
+`QF_MAX_PENDING` is exceeded, and when a client goes over the per-IP API rate limit.
 
 ## Tests
 
@@ -107,9 +120,13 @@ backend/
   internal/store     repository interfaces (+ sqlite/ implementation, migrations)
   internal/queue     QueueBackend + in-memory priority dispatcher
   internal/worker    handler contract, worker pool, leases, heartbeats
-  internal/engine    startup recovery, scheduler, lease reaper, health monitor
+  internal/engine    startup recovery, promoter, lease reaper, health monitor, extra loops
+  internal/scheduler cron parser, CronScheduler, schedule management
+  internal/metrics   analytics, time-series sampler, Prometheus exposition
+  internal/stream    SSE hub tailing the events table
+  internal/sysstats  process CPU/memory sampling (no cgo)
   internal/retry     backoff policies
-  internal/handlers  demo job handlers
+  internal/handlers  demo job handlers, chaos knobs, workload presets
   internal/jobs      submission, validation, idempotency, cancellation
   internal/queues    queue management
   internal/api       Gin router, middleware, handlers
