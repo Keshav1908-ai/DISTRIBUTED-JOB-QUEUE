@@ -105,12 +105,12 @@ func (db *DB) CreateJob(ctx context.Context, job *domain.Job, events []domain.Ev
 		_, err := tx.ExecContext(ctx, `INSERT INTO jobs (
 			id, queue_id, name, job_type, payload, priority, status, max_attempts, attempts, timeout_seconds,
 			retry_strategy, retry_base_delay_ms, dead_letter, idempotency_key, request_hash, run_at,
-			created_at, updated_at, replay_of, schedule_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			created_at, updated_at, replay_of, schedule_id, attempt_budget
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			job.ID, job.QueueID, job.Name, job.Type, string(job.Payload), int(job.Priority), job.Status,
 			job.MaxAttempts, job.TimeoutSeconds, job.RetryStrategy, job.RetryBaseDelayMs, boolInt(job.DeadLetter),
 			nullStr(job.IdempotencyKey), job.RequestHash, ms(job.RunAt), ms(job.CreatedAt), ms(job.UpdatedAt),
-			nullStr(job.ReplayOf), nullStr(job.ScheduleID))
+			nullStr(job.ReplayOf), nullStr(job.ScheduleID), job.MaxAttempts)
 		if err != nil {
 			if isConstraint(err, "FOREIGN KEY") {
 				return domain.Invalid("queue", "queue %s does not exist", job.QueueID)

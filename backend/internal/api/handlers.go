@@ -158,6 +158,21 @@ func (s *Server) jobAttempts(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"attempts": as})
 }
 
+// cancelJob: 200 when the job is cancelled outright, 202 when a running job
+// has been asked to stop (it becomes CANCELLED once its handler returns).
+func (s *Server) cancelJob(c *gin.Context) {
+	j, cancelled, err := s.jobs.Cancel(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		s.fail(c, err)
+		return
+	}
+	status := http.StatusOK
+	if !cancelled {
+		status = http.StatusAccepted
+	}
+	c.JSON(status, viewJob(j))
+}
+
 // ---- queues ----
 
 func (s *Server) createQueue(c *gin.Context) {
@@ -335,9 +350,10 @@ func (s *Server) systemStatus(c *gin.Context) {
 		"jobs":           gin.H{"total": total, "by_status": counts},
 		"queues":         gin.H{"total": len(qs), "paused": paused},
 	}
-	for k, v := range s.opts.Info {
-		resp[k] = v
+	if s.engine != nil {
+		resp["engine"] = s.engine.Status()
 	}
+	resp["handler_types"] = s.opts.HandlerTypes
 	c.JSON(http.StatusOK, resp)
 }
 

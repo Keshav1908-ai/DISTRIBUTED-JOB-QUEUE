@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"queueflow/internal/engine"
 	"queueflow/internal/jobs"
 	"queueflow/internal/queues"
 	"queueflow/internal/store"
@@ -25,29 +26,32 @@ type Deps struct {
 	Store  store.Store
 	Jobs   *jobs.Service
 	Queues *queues.Service
+	// Engine is optional (nil in API-only tests).
+	Engine *engine.Engine
 	Log    *slog.Logger
 }
 
 type Options struct {
 	CORSOrigins     []string
 	MaxPayloadBytes int
-	// Info is merged into /system/status (e.g. worker configuration).
-	Info map[string]any
+	// HandlerTypes lists the job types the workers can execute.
+	HandlerTypes []string
 }
 
 type Server struct {
 	store   store.Store
 	jobs    *jobs.Service
 	queues  *queues.Service
+	engine  *engine.Engine
 	log     *slog.Logger
 	opts    Options
 	started time.Time
-	engine  *gin.Engine
+	router  *gin.Engine
 }
 
 func New(d Deps, o Options) *Server {
 	gin.SetMode(gin.ReleaseMode)
-	s := &Server{store: d.Store, jobs: d.Jobs, queues: d.Queues, log: d.Log, opts: o, started: time.Now()}
+	s := &Server{store: d.Store, jobs: d.Jobs, queues: d.Queues, engine: d.Engine, log: d.Log, opts: o, started: time.Now()}
 
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
@@ -68,6 +72,7 @@ func New(d Deps, o Options) *Server {
 		v1.GET("/jobs/:id", s.getJob)
 		v1.GET("/jobs/:id/events", s.jobEvents)
 		v1.GET("/jobs/:id/attempts", s.jobAttempts)
+		v1.POST("/jobs/:id/cancel", s.cancelJob)
 
 		v1.POST("/queues", s.createQueue)
 		v1.GET("/queues", s.listQueues)
@@ -80,12 +85,12 @@ func New(d Deps, o Options) *Server {
 		v1.GET("/events", s.listEvents)
 		v1.GET("/system/status", s.systemStatus)
 	}
-	s.engine = r
+	s.router = r
 	return s
 }
 
 // Handler returns the root http.Handler.
-func (s *Server) Handler() http.Handler { return s.engine }
+func (s *Server) Handler() http.Handler { return s.router }
 
 // decodeJSON strictly decodes the request body into v: unknown fields and
 // trailing data are rejected, oversize bodies map to 413.

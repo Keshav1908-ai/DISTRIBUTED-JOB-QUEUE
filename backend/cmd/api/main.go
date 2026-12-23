@@ -1,5 +1,6 @@
-// Command api runs the QueueFlow server: REST API, SQLite persistence and (from
-// Phase 2) the embedded dispatcher and worker pool.
+// Command api runs the QueueFlow server: REST API, SQLite persistence, the
+// control-plane loops (scheduler, lease reaper, heartbeat monitor) and, by
+// default, an embedded worker pool.
 //
 //	go run ./cmd/api
 package main
@@ -17,10 +18,13 @@ import (
 
 	"queueflow/internal/api"
 	"queueflow/internal/config"
+	"queueflow/internal/engine"
+	"queueflow/internal/handlers"
 	"queueflow/internal/jobs"
 	"queueflow/internal/logging"
 	"queueflow/internal/queues"
 	"queueflow/internal/store/sqlite"
+	"queueflow/internal/worker"
 )
 
 func main() {
@@ -52,17 +56,32 @@ func run() error {
 	defer db.Close()
 	log.Info("database ready", "path", db.Path())
 
+	reg := worker.NewRegistry()
+	handlers.Register(reg)
+
+	eng := engine.New(engine.Config{
+		EmbeddedWorkers: cfg.EmbeddedWorkers, Workers: cfg.Workers, Concurrency: cfg.WorkerConcurrency,
+		LeaseTTL: cfg.LeaseTTL, HeartbeatInterval: cfg.HeartbeatInterval, TimeoutGrace: cfg.TimeoutGrace,
+		AgingInterval: cfg.AgingInterval, DispatchBuffer: cfg.DispatchBuffer,
+	}, db, reg, log)
+
 	jobSvc := jobs.NewService(db, jobs.Defaults{
 		MaxRetries: cfg.DefaultMaxRetries, TimeoutSeconds: cfg.DefaultTimeoutSeconds,
 		MaxPayloadBytes: cfg.MaxPayloadBytes,
 	}, log)
+	jobSvc.SetEnqueuer(eng)
 	queueSvc := queues.NewService(db, log)
+	queueSvc.SetObserver(eng.QueueChanged)
 
-	srv := api.New(api.Deps{Store: db, Jobs: jobSvc, Queues: queueSvc, Log: log}, api.Options{
-		CORSOrigins: cfg.CORSOrigins, MaxPayloadBytes: cfg.MaxPayloadBytes,
-		Info: map[string]any{"workers": map[string]any{
-			"embedded": cfg.EmbeddedWorkers, "configured": cfg.Workers, "concurrency": cfg.WorkerConcurrency,
-		}},
+	startCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	err = eng.Start(startCtx)
+	cancel()
+	if err != nil {
+		return err
+	}
+
+	srv := api.New(api.Deps{Store: db, Jobs: jobSvc, Queues: queueSvc, Engine: eng, Log: log}, api.Options{
+		CORSOrigins: cfg.CORSOrigins, MaxPayloadBytes: cfg.MaxPayloadBytes, HandlerTypes: reg.Types(),
 	})
 
 	httpSrv := &http.Server{
@@ -70,7 +89,7 @@ func run() error {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		// WriteTimeout is left at 0 so SSE streams (Phase 4) are not cut off;
+		// WriteTimeout is left at 0 so SSE streams are not cut off;
 		// non-streaming handlers are bounded by their request contexts.
 		IdleTimeout:    120 * time.Second,
 		MaxHeaderBytes: 1 << 20,
@@ -88,17 +107,23 @@ func run() error {
 	select {
 	case err := <-errCh:
 		if err != nil {
+			shutCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			eng.Stop(shutCtx)
+			cancel()
 			return fmt.Errorf("http server: %w", err)
 		}
 	case <-ctx.Done():
 		log.Info("shutdown signal received; draining")
 	}
 
+	// Order: stop taking requests, then drain workers (finish or release
+	// in-flight jobs), then close the database (deferred).
 	shutCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutCtx); err != nil {
 		log.Error("http shutdown", "error", err)
 	}
+	eng.Stop(shutCtx)
 	log.Info("shutdown complete")
 	return nil
 }

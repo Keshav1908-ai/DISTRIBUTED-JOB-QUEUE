@@ -84,6 +84,22 @@ func (j *Job) Duration() *int64 {
 	return &d
 }
 
+// JobRef is the minimal, immutable view of a ready job that the dispatcher
+// keeps in memory. The full record is always re-read from the store on claim.
+type JobRef struct {
+	ID       string
+	QueueID  string
+	Priority Priority
+	// ReadyAt is when the job became eligible (its run_at); used for FIFO
+	// order within a priority and for aging.
+	ReadyAt time.Time
+}
+
+// Ref returns the dispatcher view of j.
+func (j *Job) Ref() JobRef {
+	return JobRef{ID: j.ID, QueueID: j.QueueID, Priority: j.Priority, ReadyAt: j.RunAt}
+}
+
 // QueueStatus is whether a queue's jobs are dispatched.
 type QueueStatus string
 

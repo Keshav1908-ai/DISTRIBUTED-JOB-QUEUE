@@ -16,14 +16,28 @@ import (
 
 var nameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.\-]{0,62}$`)
 
+// Observer is told about every committed queue change so the dispatcher can
+// apply pause/limits immediately (it also re-syncs periodically).
+type Observer func(q *domain.Queue, deleted bool)
+
 type Service struct {
-	repo store.Store
-	log  *slog.Logger
-	now  func() time.Time
+	repo     store.Store
+	log      *slog.Logger
+	now      func() time.Time
+	observer Observer
 }
 
 func NewService(repo store.Store, log *slog.Logger) *Service {
 	return &Service{repo: repo, log: log, now: time.Now}
+}
+
+// SetObserver registers the dispatcher hook.
+func (s *Service) SetObserver(o Observer) { s.observer = o }
+
+func (s *Service) notify(q *domain.Queue, deleted bool) {
+	if s.observer != nil && q != nil {
+		s.observer(q, deleted)
+	}
 }
 
 type CreateRequest struct {
@@ -69,6 +83,7 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (*domain.Queue,
 	})
 	if err == nil {
 		s.log.Info("queue created", "queue_id", out.ID, "queue", out.Name)
+		s.notify(out, false)
 	}
 	return out, err
 }
@@ -168,7 +183,11 @@ func (s *Service) Update(ctx context.Context, id string, req UpdateRequest) (*do
 	if err != nil {
 		return nil, err
 	}
-	return s.Get(ctx, q.ID)
+	out, err := s.Get(ctx, q.ID)
+	if err == nil {
+		s.notify(out, false)
+	}
+	return out, err
 }
 
 // SetPaused pauses or resumes dispatch. Submissions are still accepted while
@@ -188,7 +207,11 @@ func (s *Service) SetPaused(ctx context.Context, id string, paused bool) (*domai
 		return nil, err
 	}
 	s.log.Info("queue "+verb, "queue_id", q.ID, "queue", q.Name)
-	return s.Get(ctx, q.ID)
+	out, err := s.Get(ctx, q.ID)
+	if err == nil {
+		s.notify(out, false)
+	}
+	return out, err
 }
 
 func (s *Service) Delete(ctx context.Context, id string, force bool) error {
@@ -202,6 +225,7 @@ func (s *Service) Delete(ctx context.Context, id string, force bool) error {
 	})
 	if err == nil {
 		s.log.Warn("queue deleted", "queue_id", q.ID, "queue", q.Name, "force", force)
+		s.notify(q, true)
 	}
 	return err
 }

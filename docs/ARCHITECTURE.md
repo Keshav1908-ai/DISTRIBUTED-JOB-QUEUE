@@ -26,14 +26,14 @@ flowchart LR
         SSE[SSE hub 🔜]
         JS[Job service ✅]
         QS[Queue service ✅]
-        DISP[Dispatcher 🔜<br/>per-queue priority heaps · aging]
-        SCHED[Scheduler 🔜<br/>delayed · retry backoff · cron]
-        POOL[Embedded worker pool 🔜<br/>N workers × concurrency]
-        MON[Monitor 🔜<br/>heartbeats · lease reaper]
+        DISP[Dispatcher ✅<br/>per-queue priority heaps · aging]
+        SCHED[Scheduler ✅<br/>delayed · retry backoff · cron 🔜]
+        POOL[Embedded worker pool ✅<br/>N workers × concurrency]
+        MON[Monitor ✅<br/>heartbeats · lease reaper]
         MET[Metrics collector 🔜]
     end
 
-    EXT[Standalone worker process 🔜<br/>go run ./cmd/worker]
+    EXT[Standalone worker process ✅<br/>go run ./cmd/worker]
     DB[(SQLite file · WAL ✅<br/>source of truth)]
 
     UI -- REST --> GIN
@@ -64,7 +64,7 @@ process" demonstration with no Redis.
 backend/
   cmd/api        server entry point ✅
   cmd/seed       demo workload generator (uses the public API) ✅
-  cmd/worker     standalone worker 🔜
+  cmd/worker     standalone worker process ✅
   internal/
     domain       entities, state machine, priorities, IDs, errors ✅
     store        repository interfaces (the upgrade seam) ✅
@@ -74,10 +74,12 @@ backend/
     api          Gin router, middleware, error envelope ✅
     config       env + .env loading ✅
     logging      slog JSON/text logger ✅
-    queue        QueueBackend interface + in-memory dispatcher 🔜
-    worker       WorkerRegistry, pool, handlers, heartbeats 🔜
-    scheduler    Scheduler interface, delayed/cron promotion 🔜
-    retry        backoff policies 🔜
+    queue        QueueBackend interface + in-memory dispatcher ✅
+    worker       handler contract, pool, sources, heartbeats, leases ✅
+    handlers     demo job handlers (email, report, file, AI, failure modes) ✅
+    engine       control plane: recovery, promoter, reaper, monitor, reconcile ✅
+    scheduler    Scheduler interface, cron schedules 🔜
+    retry        backoff policies + retry decision ✅
     metrics      MetricsCollector interface + in-memory impl 🔜
     events       SSE broadcast hub 🔜
 ```
@@ -87,9 +89,9 @@ backend/
 | Interface | Prototype implementation | Future implementation |
 |---|---|---|
 | `store.JobRepository`, `QueueRepository`, `EventRepository` ✅ | SQLite | PostgreSQL (same SQL shape; `SELECT … FOR UPDATE SKIP LOCKED` for claims) |
-| `queue.QueueBackend` 🔜 | in-memory heaps, rebuilt from SQLite | Redis sorted sets + Lua claim scripts |
-| `worker.WorkerRegistry` 🔜 | SQLite `workers` table + in-memory view | Redis keys with TTL |
-| `scheduler.Scheduler` 🔜 | in-process ticker over SQLite | leader-elected scheduler |
+| `queue.QueueBackend` ✅ | in-memory heaps, rebuilt from SQLite | Redis sorted sets + Lua claim scripts |
+| `store.WorkerRegistry` ✅, `store.LeaseRepository` ✅ | SQLite `workers` table; fenced lease SQL | Redis keys with TTL |
+| `scheduler.Scheduler` 🔜 (delayed/retry promotion ✅ in `engine`) | in-process ticker over SQLite | leader-elected scheduler |
 | `metrics.MetricsCollector` 🔜 | in-memory histograms + SQL aggregates | Prometheus / OpenTelemetry |
 
 ## 3. Data model
@@ -153,7 +155,7 @@ never rewritten.
 
 ## 5. Critical concurrency & reliability decisions
 
-### D1. SQLite is the source of truth; memory is a rebuildable index ✅/🔜
+### D1. SQLite is the source of truth; memory is a rebuildable index ✅
 Submission commits the job **and** its `job.created`/`job.queued` events in one
 transaction, and only then notifies the dispatcher (`jobs.Enqueuer`). If the
 process dies between commit and notify, nothing is lost. Startup recovery and a
@@ -173,7 +175,7 @@ SQLite permits one writer at a time. The store opens **two pools**:
 loss can lose the last few transactions but cannot corrupt the database. A
 `kill -9` of the process loses nothing that was committed.
 
-### D3. Claiming is a compare-and-set, not GET-then-SET 🔜
+### D3. Claiming is a compare-and-set, not GET-then-SET ✅
 Two independent layers prevent double execution:
 1. **Dispatcher** (in-process): a mutex-guarded heap hands each job ID to one
    worker goroutine over a bounded channel.
@@ -193,7 +195,7 @@ If the dispatcher ever delivered a job twice, the second claim affects 0 rows
 and is dropped. `TestTransitionCompareAndSet` already shows 20 racing goroutines
 producing exactly one winner.
 
-### D4. Leases with fencing tokens 🔜
+### D4. Leases with fencing tokens ✅
 Every claim mints a random `lease_token`. While the handler runs, the worker
 renews the lease every `lease/3`. **Every** later write by that worker (renew,
 ack, fail, cancel-ack) includes `AND lease_token = ?`. If a worker stalls, its
@@ -201,14 +203,14 @@ lease expires and the job is recovered and re-claimed with a new token. When the
 stale worker wakes up, its ack affects 0 rows, is rejected, and is logged as
 `job.stale_ack_rejected`. A worker can never complete a job it no longer owns.
 
-### D5. Heartbeats and failure detection 🔜
+### D5. Heartbeats and failure detection ✅
 Workers upsert `workers.last_heartbeat` every `QF_HEARTBEAT_INTERVAL` (default
 2s). The monitor marks a worker `DEGRADED` after 3 missed intervals and `OFFLINE`
 after 6. A lease reaper (1s tick) moves `PROCESSING` jobs with
 `lease_expires_at < now` back to `QUEUED`, or to `DEAD_LETTER` if attempts are
 exhausted, and marks the attempt `ABANDONED`.
 
-### D6. Startup recovery 🔜
+### D6. Startup recovery ✅
 On boot: (1) mark workers from previous runs `OFFLINE`; (2) recover
 `PROCESSING` jobs whose lease belongs to a worker that is no longer alive.
 Embedded workers die with the process, so their jobs are recovered immediately.
@@ -216,7 +218,7 @@ Jobs held by standalone workers wait for lease expiry. (3) Load
 `QUEUED`/`RETRYING`/`SCHEDULED` jobs into the dispatcher and scheduler
 indexes.
 
-### D7. Priority scheduling without starvation 🔜
+### D7. Priority scheduling without starvation ✅
 Each queue has a heap ordered by *effective priority*, then `run_at`, then ID.
 The policy is set per queue:
 - `strict`: the rank is used as-is.
@@ -228,7 +230,7 @@ The policy is set per queue:
 Across queues the dispatcher round-robins over active (non-paused) queues while
 respecting each queue's `max_concurrency` and token-bucket `rate_limit_per_sec`.
 
-### D8. Retries and backoff 🔜
+### D8. Retries and backoff ✅
 `delay(n) = base × 2^(n−1)`, capped at 5 minutes. `fixed` uses `base`;
 `exponential_jitter` uses *equal jitter* (`d/2 + rand(0, d/2)`) to avoid
 thundering herds while keeping a floor. A failed attempt moves the job
@@ -237,7 +239,7 @@ to `QUEUED` when due. Once attempts are exhausted the job moves to `DEAD_LETTER`
 (or `FAILED` if `dead_letter=false`). Handlers can return a *permanent* error to
 skip straight to the DLQ.
 
-### D9. Timeouts and cooperative cancellation 🔜
+### D9. Timeouts and cooperative cancellation ✅
 Each attempt runs under `context.WithTimeout(timeout_seconds)`. Go cannot kill a
 goroutine, so on timeout the attempt is recorded as `TIMED_OUT`, the retry
 policy is applied, and the lease is released. A handler that ignores its
@@ -263,17 +265,37 @@ differs, the response is `422 idempotency_mismatch`. A partial unique index
 backs this up. `TestIdempotencyUnderConcurrency` fires 50 concurrent
 submissions with one key and asserts 1 row and 1 creator.
 
-### D12. Backpressure 🔜
-- per-queue `max_depth`: submissions get `429` once pending ≥ depth
-- per-queue `max_concurrency` and token-bucket rate limits at dispatch
-- bounded dispatcher → worker channels
-- global worker concurrency (`QF_WORKERS × QF_WORKER_CONCURRENCY`)
+### D12. Backpressure ✅ (partial)
+- ✅ per-queue `max_concurrency` and token-bucket `rate_limit_per_sec` at dispatch
+- ✅ bounded dispatcher buffer (`QF_DISPATCH_BUFFER`); overflow stays durable in SQLite and is picked up by reconcile
+- ✅ global worker concurrency (`QF_WORKERS × QF_WORKER_CONCURRENCY`)
+- 🔜 per-queue `max_depth`: submissions get `429` once pending ≥ depth (Phase 4)
 
-### D13. Graceful shutdown 🔜
+### D13. Graceful shutdown ✅
 On SIGINT/SIGTERM: stop the HTTP listener ✅ → stop claiming → let in-flight jobs
 finish within `QF_SHUTDOWN_TIMEOUT` while leases keep renewing → ack completed
 jobs → release unfinished leases (back to `QUEUED`, attempt `ABANDONED`) →
 deregister workers (`OFFLINE`) → close the DB.
+
+### Implementation notes (Phases 2–3)
+- **Aging is a static key.** `key = ready_at + rank × aging_interval`.
+  Comparing two jobs, *now* cancels out of `rank − wait/interval`, so heaps never
+  need re-sorting. The dispatcher compares only the heads of the four per-level
+  heaps. Standalone workers use the same formula in SQL
+  (`ORDER BY run_at + priority × interval`).
+- **Wake-ups are broadcast.** The dispatcher closes and replaces a channel on
+  every state change, so a burst of pushes wakes every blocked worker slot
+  rather than just one.
+- **The reaper is fenced too.** It recovers a job with
+  `FinishAttempt(..., token = the stale token)`. If the worker acknowledged
+  between the reaper's read and its write, the recovery becomes a no-op.
+- **Shutdown refunds the attempt** (`max_attempts + 1`) because it is not the
+  job's fault. A crash or an expired lease **consumes** the attempt, so a job
+  that crashes its worker every time (a poison pill) still ends in the DLQ.
+- **Lost lease ⇒ result discarded.** The worker logs `job.stale_ack_rejected`
+  in the job's timeline. That is the fencing token at work, visible to users.
+- **Simulated crash** (`Pool.Crash`, used by tests and the chaos panel) stops
+  heartbeats, acks and releases at once, exactly like a killed process.
 
 ## 6. Sequence diagrams
 
@@ -305,7 +327,7 @@ sequenceDiagram
     end
 ```
 
-### Job execution 🔜
+### Job execution ✅
 ```mermaid
 sequenceDiagram
     participant D as Dispatcher
@@ -328,7 +350,7 @@ sequenceDiagram
     end
 ```
 
-### Job retry 🔜
+### Job retry ✅
 ```mermaid
 sequenceDiagram
     participant W as Worker
@@ -345,7 +367,7 @@ sequenceDiagram
     end
 ```
 
-### Worker crash recovery 🔜
+### Worker crash recovery ✅
 ```mermaid
 sequenceDiagram
     participant W1 as Worker 1 (crashes)
@@ -362,7 +384,7 @@ sequenceDiagram
     W1->>DB: ack J WHERE lease_token=T1 → 0 rows (fenced), stale_ack_rejected
 ```
 
-### Job cancellation 🔜
+### Job cancellation ✅
 ```mermaid
 sequenceDiagram
     participant C as Client

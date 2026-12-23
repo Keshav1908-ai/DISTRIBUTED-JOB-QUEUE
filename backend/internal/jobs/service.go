@@ -24,6 +24,8 @@ import (
 // dispatcher can always rebuild its state from the repository.
 type Enqueuer interface {
 	Enqueue(job *domain.Job)
+	// Withdraw drops a job that is no longer QUEUED (cancelled, deleted).
+	Withdraw(jobID string)
 }
 
 type Defaults struct {
@@ -285,6 +287,21 @@ func (s *Service) Attempts(ctx context.Context, id string) ([]domain.Attempt, er
 		return nil, err
 	}
 	return s.repo.ListAttempts(ctx, id)
+}
+
+// Cancel cancels a job that has not started (cancelled=true) or asks the
+// worker running it to stop cooperatively (cancelled=false, the job stays
+// PROCESSING until the handler returns).
+func (s *Service) Cancel(ctx context.Context, id string) (*domain.Job, bool, error) {
+	job, cancelled, err := s.repo.CancelJob(ctx, id, domain.Event{Component: "api"})
+	if err != nil {
+		return nil, false, err
+	}
+	if cancelled && s.enqueuer != nil {
+		s.enqueuer.Withdraw(id)
+	}
+	s.log.Info("job cancel", "job_id", id, "cancelled", cancelled, "status", job.Status)
+	return job, cancelled, nil
 }
 
 func mustJSON(v any) json.RawMessage {

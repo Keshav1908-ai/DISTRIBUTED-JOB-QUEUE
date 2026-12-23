@@ -36,6 +36,8 @@ func (r *recordingEnqueuer) Enqueue(j *domain.Job) {
 	r.jobs = append(r.jobs, j.ID)
 }
 
+func (r *recordingEnqueuer) Withdraw(string) {}
+
 func newHarness(t *testing.T) *harness {
 	t.Helper()
 	db, err := sqlite.Open(context.Background(), filepath.Join(t.TempDir(), "api.db"), sqlite.Options{})

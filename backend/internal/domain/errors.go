@@ -15,7 +15,11 @@ var (
 	// request body.
 	ErrIdempotencyMismatch = errors.New("idempotency key reused with a different request")
 	ErrQueueNotEmpty       = errors.New("queue has active jobs")
-	ErrProtected           = errors.New("resource is protected")
+	// ErrLeaseLost means a fenced write was rejected: the caller's lease token
+	// no longer owns the job (it expired and the job was recovered, or the job
+	// was finished by someone else).
+	ErrLeaseLost = errors.New("lease lost")
+	ErrProtected = errors.New("resource is protected")
 )
 
 // ValidationError is returned for bad client input. Field is the JSON field.

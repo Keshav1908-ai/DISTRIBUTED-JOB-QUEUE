@@ -24,10 +24,17 @@ type Config struct {
 	DefaultTimeoutSeconds int
 	MaxPayloadBytes       int
 
-	// Worker pool (used from Phase 2).
+	// Worker pool.
 	Workers           int
 	WorkerConcurrency int
 	EmbeddedWorkers   bool
+
+	// Reliability tuning.
+	LeaseTTL          time.Duration
+	HeartbeatInterval time.Duration
+	TimeoutGrace      time.Duration
+	AgingInterval     time.Duration
+	DispatchBuffer    int
 
 	ShutdownTimeout time.Duration
 }
@@ -54,6 +61,20 @@ func Load(envFile string) (Config, error) {
 		WorkerConcurrency:     integer("QF_WORKER_CONCURRENCY", 4, &errs),
 		EmbeddedWorkers:       boolean("QF_EMBEDDED_WORKERS", true, &errs),
 		ShutdownTimeout:       duration("QF_SHUTDOWN_TIMEOUT", 30*time.Second, &errs),
+		LeaseTTL:              duration("QF_LEASE_TTL", 15*time.Second, &errs),
+		HeartbeatInterval:     duration("QF_HEARTBEAT_INTERVAL", 2*time.Second, &errs),
+		TimeoutGrace:          duration("QF_TIMEOUT_GRACE", 2*time.Second, &errs),
+		AgingInterval:         duration("QF_AGING_INTERVAL", 15*time.Second, &errs),
+		DispatchBuffer:        integer("QF_DISPATCH_BUFFER", 10000, &errs),
+	}
+	if c.LeaseTTL < time.Second {
+		errs = append(errs, "QF_LEASE_TTL must be >= 1s")
+	}
+	if c.HeartbeatInterval < 100*time.Millisecond || c.HeartbeatInterval > c.LeaseTTL/2 {
+		errs = append(errs, "QF_HEARTBEAT_INTERVAL must be >= 100ms and at most half of QF_LEASE_TTL")
+	}
+	if c.DispatchBuffer < 100 {
+		errs = append(errs, "QF_DISPATCH_BUFFER must be >= 100")
 	}
 	if c.DefaultMaxRetries < 0 || c.DefaultMaxRetries > 25 {
 		errs = append(errs, "QF_DEFAULT_MAX_RETRIES must be 0..25")

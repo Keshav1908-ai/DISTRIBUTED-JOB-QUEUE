@@ -53,11 +53,86 @@ type EventRepository interface {
 	ListEvents(ctx context.Context, f EventFilter) ([]domain.Event, error)
 }
 
+// Lease identifies who is claiming a job and for how long.
+type Lease struct {
+	WorkerID string
+	// Token is the fencing token; every later write by this owner must
+	// present it.
+	Token string
+	TTL   time.Duration
+}
+
+// Finish closes the current attempt of a PROCESSING job and moves the job to
+// To. It is fenced: it only applies while Token still owns the job.
+type Finish struct {
+	JobID   string
+	Token   string
+	To      domain.Status
+	Attempt domain.AttemptStatus
+	// RunAt is the next eligibility time (RETRYING / QUEUED); nil = now.
+	RunAt *time.Time
+	Error string
+	Stack string
+	// Result is stored on COMPLETED.
+	Result []byte
+	// RefundAttempt grants one extra attempt (used when the attempt was cut
+	// short by a graceful shutdown, which is not the job's fault).
+	RefundAttempt bool
+	Event         domain.Event
+}
+
+// LeaseRepository holds the ownership protocol: claim (compare-and-set),
+// renew, finish, cancel request, plus the sweeps that the scheduler and the
+// lease reaper run. See docs/ARCHITECTURE.md D3–D6.
+type LeaseRepository interface {
+	// ClaimJob moves a specific QUEUED job to PROCESSING under lease l and
+	// opens attempt N+1. ErrConflict if the job is no longer QUEUED.
+	ClaimJob(ctx context.Context, jobID string, l Lease) (*domain.Job, error)
+	// ClaimNext atomically picks and claims the most eligible QUEUED job
+	// (active queue, under its concurrency cap, aged priority order). Used
+	// by standalone workers that have no in-memory dispatcher. ErrNotFound
+	// when nothing is ready.
+	ClaimNext(ctx context.Context, l Lease, agingInterval time.Duration) (*domain.Job, error)
+	// RenewLease extends the lease; reports whether cancellation was
+	// requested. ErrLeaseLost if token no longer owns the job.
+	RenewLease(ctx context.Context, jobID, token string, ttl time.Duration) (cancelRequested bool, err error)
+	FinishAttempt(ctx context.Context, f Finish) (*domain.Job, error)
+	// CancelJob cancels a not-yet-running job outright (cancelled=true) or
+	// flags a PROCESSING job for cooperative cancellation (cancelled=false).
+	CancelJob(ctx context.Context, jobID string, ev domain.Event) (job *domain.Job, cancelled bool, err error)
+	// PromoteDue moves SCHEDULED/RETRYING jobs whose run_at <= now to QUEUED.
+	PromoteDue(ctx context.Context, now time.Time, limit int) ([]domain.Job, error)
+	// RecoverableJobs lists PROCESSING jobs whose lease expired or whose
+	// worker is OFFLINE/unknown.
+	RecoverableJobs(ctx context.Context, now time.Time, limit int) ([]domain.Job, error)
+	// ListReady returns QUEUED jobs (dispatcher rebuild / reconcile).
+	ListReady(ctx context.Context, limit int) ([]domain.JobRef, error)
+}
+
+// WorkerRegistry persists worker registrations and heartbeats.
+type WorkerRegistry interface {
+	RegisterWorker(ctx context.Context, w *domain.Worker) error
+	// Heartbeat refreshes liveness; a worker previously marked DEGRADED or
+	// OFFLINE is revived (its old jobs have been recovered meanwhile).
+	Heartbeat(ctx context.Context, id string, status domain.WorkerStatus, active int) error
+	DeregisterWorker(ctx context.Context, id string, reason string) error
+	GetWorker(ctx context.Context, id string) (*domain.Worker, error)
+	ListWorkers(ctx context.Context, includeOffline bool) ([]domain.Worker, error)
+	// MarkStaleWorkers degrades/offlines workers whose heartbeat is older
+	// than the thresholds and returns the workers that changed.
+	MarkStaleWorkers(ctx context.Context, now time.Time, degradedAfter, offlineAfter time.Duration) ([]domain.Worker, error)
+	// MarkModeOffline marks every live worker of a mode OFFLINE (startup:
+	// embedded workers died with the previous process).
+	MarkModeOffline(ctx context.Context, mode, reason string) (int, error)
+}
+
 // Store bundles all repositories plus lifecycle hooks.
 type Store interface {
 	JobRepository
 	QueueRepository
 	EventRepository
+	LeaseRepository
+	WorkerRegistry
 	Ping(ctx context.Context) error
 	Close() error
 }
