@@ -1,0 +1,1280 @@
+openapi: 3.1.0
+info:
+  title: QueueFlow API
+  version: 1.0.0
+  summary: Distributed job queue with priorities, retries, leases and live observability.
+  description: |
+    QueueFlow accepts jobs over HTTP, runs them on a pool of workers and
+    records every attempt. Delivery is **at-least-once**: a job can run again
+    if its worker dies after doing the work but before acknowledging it, so
+    handlers with side effects should be idempotent.
+
+    Conventions:
+    - JSON with `snake_case` fields; times are RFC 3339 UTC.
+    - Request bodies are decoded strictly: unknown fields, wrong types and
+      trailing data are rejected with `400`.
+    - Every error uses one envelope (see `Error`) and carries the request ID
+      that also appears in the `X-Request-ID` response header and server logs.
+    - `429` means either the per-client rate limit (`rate_limited`) or a full
+      queue or system (`backpressure`). Both send `Retry-After` in seconds.
+  license:
+    name: MIT
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development (default QF_HTTP_ADDR)
+tags:
+  - name: Jobs
+  - name: Queues
+  - name: Dead letters
+  - name: Workers
+  - name: Schedules
+  - name: Analytics
+  - name: Events
+  - name: Testing
+    description: Fault injection and demo workloads for exercising the queue.
+  - name: System
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Liveness
+      description: 200 while the process is running. Exempt from the rate limit.
+      operationId: health
+      responses:
+        "200":
+          description: Alive
+          content:
+            application/json:
+              schema: { type: object, properties: { status: { type: string, example: ok } } }
+  /ready:
+    get:
+      tags: [System]
+      summary: Readiness
+      description: 200 when the database answers, otherwise 503.
+      operationId: ready
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema: { type: object, properties: { status: { type: string, example: ready }, checks: { type: object, additionalProperties: { type: string } } } }
+        "503": { $ref: "#/components/responses/Error" }
+  /metrics:
+    get:
+      tags: [System]
+      summary: Prometheus metrics
+      description: Prometheus text exposition, cached for 5 seconds.
+      operationId: prometheus
+      responses:
+        "200":
+          description: Metrics
+          content:
+            text/plain:
+              schema: { type: string }
+  /api/openapi.json:
+    get:
+      tags: [System]
+      summary: This specification as JSON
+      operationId: openapiJSON
+      responses:
+        "200": { description: OpenAPI document, content: { application/json: { schema: { type: object } } } }
+  /api/openapi.yaml:
+    get:
+      tags: [System]
+      summary: This specification as YAML
+      operationId: openapiYAML
+      responses:
+        "200": { description: OpenAPI document, content: { application/yaml: { schema: { type: string } } } }
+  /api/v1/system/status:
+    get:
+      tags: [System]
+      summary: System overview
+      operationId: systemStatus
+      responses:
+        "200":
+          description: Status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SystemStatus" }
+
+  # ---------------------------------------------------------------- jobs
+  /api/v1/jobs:
+    post:
+      tags: [Jobs]
+      summary: Submit a job
+      description: |
+        The job is committed to the database before it is handed to a worker,
+        so an accepted job is never lost. Send an `Idempotency-Key` header (or
+        `idempotency_key` field) to make retries of this request safe: the same
+        key with the same body returns the original job with `200`; with a
+        different body, `422`.
+      operationId: submitJob
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          schema: { type: string, maxLength: 200 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubmitJob" }
+            example:
+              name: generate-monthly-report
+              type: report.generate
+              queue: reports
+              payload: { report_id: RPT-1024, format: pdf }
+              priority: high
+              max_retries: 3
+              timeout: 120
+      responses:
+        "201":
+          description: Created
+          content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } }
+        "200":
+          description: Idempotent replay; the original job
+          content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/TooMany" }
+    get:
+      tags: [Jobs]
+      summary: List jobs
+      operationId: listJobs
+      parameters:
+        - { $ref: "#/components/parameters/Status" }
+        - { $ref: "#/components/parameters/PriorityFilter" }
+        - { name: queue, in: query, description: Queue name or ID, schema: { type: string } }
+        - { name: type, in: query, schema: { type: string } }
+        - { name: worker, in: query, description: Jobs whose current or last attempt ran on this worker, schema: { type: string } }
+        - { name: q, in: query, description: Search in name and ID, schema: { type: string } }
+        - { name: created_after, in: query, schema: { type: string, format: date-time } }
+        - { name: created_before, in: query, schema: { type: string, format: date-time } }
+        - name: sort
+          in: query
+          schema: { type: string, enum: [created_at, updated_at, priority, status, name, attempts, run_at], default: created_at }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Offset" }
+      responses:
+        "200":
+          description: A page of jobs
+          content: { application/json: { schema: { $ref: "#/components/schemas/JobPage" } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/jobs/bulk:
+    post:
+      tags: [Jobs]
+      summary: Act on many jobs
+      description: Runs the action on each ID independently and reports a result per ID.
+      operationId: bulkJobs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, ids]
+              properties:
+                action: { type: string, enum: [retry, replay, cancel, delete] }
+                ids: { type: array, items: { type: string }, minItems: 1, maxItems: 1000 }
+      responses:
+        "200":
+          description: Per-ID results
+          content: { application/json: { schema: { $ref: "#/components/schemas/BulkResponse" } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/jobs/{id}:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [Jobs]
+      summary: Get a job
+      operationId: getJob
+      responses:
+        "200":
+          description: Job
+          content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Jobs]
+      summary: Delete a finished job
+      description: Only jobs in a terminal state (completed, failed, dead letter, cancelled) can be deleted.
+      operationId: deleteJob
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/jobs/{id}/events:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [Jobs]
+      summary: Job timeline
+      operationId: jobEvents
+      responses:
+        "200":
+          description: Events about this job, oldest first
+          content:
+            application/json:
+              schema: { type: object, properties: { events: { type: array, items: { $ref: "#/components/schemas/Event" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/jobs/{id}/attempts:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [Jobs]
+      summary: Job attempts
+      operationId: jobAttempts
+      responses:
+        "200":
+          description: Every attempt, with the worker, outcome, duration and error
+          content:
+            application/json:
+              schema: { type: object, properties: { attempts: { type: array, items: { $ref: "#/components/schemas/Attempt" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/jobs/{id}/cancel:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [Jobs]
+      summary: Cancel a job
+      description: |
+        A waiting job is cancelled at once (`200`). A running job is asked to
+        stop: its handler sees the request on the next lease renewal and the
+        job ends `CANCELLED` when it returns (`202`).
+      operationId: cancelJob
+      responses:
+        "200":
+          description: Cancelled
+          content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } }
+        "202":
+          description: Cancellation requested from the running worker
+          content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/jobs/{id}/retry:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [Jobs]
+      summary: Retry a failed job
+      description: Re-queues a `FAILED` or `DEAD_LETTER` job with a fresh attempt budget. Its history is kept.
+      operationId: retryJob
+      responses:
+        "200":
+          description: Re-queued
+          content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/TooMany" }
+  /api/v1/jobs/{id}/replay:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [Jobs]
+      summary: Replay a job as a new job
+      description: Creates a new job with the same definition (`replay_of` points at the original). The original is untouched.
+      operationId: replayJob
+      responses:
+        "201":
+          description: The new job
+          content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/TooMany" }
+
+  # ---------------------------------------------------------------- dead letters
+  /api/v1/dlq:
+    get:
+      tags: [Dead letters]
+      summary: List dead-lettered jobs
+      operationId: listDLQ
+      parameters:
+        - { name: queue, in: query, schema: { type: string } }
+        - { name: type, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: category, in: query, schema: { $ref: "#/components/schemas/FailureCategory" } }
+        - { $ref: "#/components/parameters/Order" }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Offset" }
+      responses:
+        "200":
+          description: A page of dead letters
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs: { type: array, items: { $ref: "#/components/schemas/DLQJob" } }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+  /api/v1/dlq/summary:
+    get:
+      tags: [Dead letters]
+      summary: Dead letters by category, type and queue
+      operationId: dlqSummary
+      responses:
+        "200":
+          description: Summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: integer }
+                  by_category: { type: array, items: { $ref: "#/components/schemas/Count" } }
+                  by_type: { type: array, items: { $ref: "#/components/schemas/Count" } }
+                  by_queue: { type: array, items: { $ref: "#/components/schemas/Count" } }
+  /api/v1/dlq/bulk:
+    post:
+      tags: [Dead letters]
+      summary: Retry, replay or delete many dead letters
+      operationId: bulkDLQ
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [retry, replay, delete] }
+                ids: { type: array, items: { type: string }, maxItems: 1000 }
+                all: { type: boolean, description: Act on every dead letter (up to 1000) instead of `ids`. }
+      responses:
+        "200":
+          description: Per-ID results
+          content: { application/json: { schema: { $ref: "#/components/schemas/BulkResponse" } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/dlq/{id}:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [Dead letters]
+      summary: Get a dead letter with its last attempt
+      operationId: getDLQ
+      responses:
+        "200":
+          description: Dead letter
+          content: { application/json: { schema: { $ref: "#/components/schemas/DLQJob" } } }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Dead letters]
+      summary: Delete a dead letter
+      operationId: deleteDLQ
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/dlq/{id}/retry:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [Dead letters]
+      summary: Retry a dead letter
+      operationId: retryDLQ
+      responses:
+        "200":
+          description: Re-queued
+          content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/dlq/{id}/replay:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [Dead letters]
+      summary: Replay a dead letter as a new job
+      operationId: replayDLQ
+      responses:
+        "201":
+          description: The new job
+          content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } }
+        "404": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- queues
+  /api/v1/queues:
+    get:
+      tags: [Queues]
+      summary: List queues with live counts
+      operationId: listQueues
+      responses:
+        "200":
+          description: Queues
+          content:
+            application/json:
+              schema: { type: object, properties: { queues: { type: array, items: { $ref: "#/components/schemas/Queue" } } } }
+    post:
+      tags: [Queues]
+      summary: Create a queue
+      operationId: createQueue
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/QueueInput" }
+      responses:
+        "201":
+          description: Created
+          content: { application/json: { schema: { $ref: "#/components/schemas/Queue" } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/queues/{id}:
+    parameters: [{ $ref: "#/components/parameters/QueueID" }]
+    get:
+      tags: [Queues]
+      summary: Get a queue
+      operationId: getQueue
+      responses:
+        "200":
+          description: Queue
+          content: { application/json: { schema: { $ref: "#/components/schemas/Queue" } } }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Queues]
+      summary: Update a queue
+      description: Only the fields sent are changed. Send `0` to remove a limit.
+      operationId: updateQueue
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/QueueUpdate" }
+      responses:
+        "200":
+          description: Updated
+          content: { application/json: { schema: { $ref: "#/components/schemas/Queue" } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Queues]
+      summary: Delete a queue
+      description: Refused while the queue has waiting jobs unless `force=true`, and always refused while any of its jobs is running.
+      operationId: deleteQueue
+      parameters:
+        - { name: force, in: query, schema: { type: boolean } }
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/queues/{id}/pause:
+    parameters: [{ $ref: "#/components/parameters/QueueID" }]
+    post:
+      tags: [Queues]
+      summary: Pause dispatch
+      description: Jobs keep being accepted and wait; running jobs finish.
+      operationId: pauseQueue
+      responses:
+        "200":
+          description: Paused
+          content: { application/json: { schema: { $ref: "#/components/schemas/Queue" } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/queues/{id}/resume:
+    parameters: [{ $ref: "#/components/parameters/QueueID" }]
+    post:
+      tags: [Queues]
+      summary: Resume dispatch
+      operationId: resumeQueue
+      responses:
+        "200":
+          description: Resumed
+          content: { application/json: { schema: { $ref: "#/components/schemas/Queue" } } }
+        "404": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- workers
+  /api/v1/workers:
+    get:
+      tags: [Workers]
+      summary: List workers
+      description: Registry state merged with this process's live pool.
+      operationId: listWorkers
+      parameters:
+        - { name: include_offline, in: query, schema: { type: boolean } }
+      responses:
+        "200":
+          description: Workers
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workers: { type: array, items: { $ref: "#/components/schemas/Worker" } }
+                  pool:
+                    type: object
+                    properties:
+                      embedded: { type: boolean }
+                      workers: { type: integer }
+                      concurrency: { type: integer }
+  /api/v1/workers/scale:
+    put:
+      tags: [Workers]
+      summary: Resize the embedded worker pool
+      description: Growing starts workers at once. Shrinking retires workers after their running jobs finish.
+      operationId: scaleWorkers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workers]
+              properties: { workers: { type: integer, minimum: 0, maximum: 64 } }
+      responses:
+        "200":
+          description: New size
+          content:
+            application/json:
+              schema: { type: object, properties: { workers: { type: integer }, pool: { type: array, items: { $ref: "#/components/schemas/PoolWorker" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/workers/{id}:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [Workers]
+      summary: Get a worker and its current jobs
+      operationId: getWorker
+      responses:
+        "200":
+          description: Worker
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  worker: { $ref: "#/components/schemas/Worker" }
+                  current_jobs: { type: array, items: { $ref: "#/components/schemas/Job" } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/workers/{id}/jobs:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [Workers]
+      summary: Attempts this worker ran
+      operationId: workerJobs
+      parameters: [{ $ref: "#/components/parameters/Limit" }]
+      responses:
+        "200":
+          description: Recent attempts, newest first
+          content:
+            application/json:
+              schema: { type: object, properties: { attempts: { type: array, items: { $ref: "#/components/schemas/WorkerAttempt" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/workers/{id}/metrics:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [Workers]
+      summary: A worker's resource samples, throughput and latency
+      operationId: workerMetrics
+      parameters: [{ $ref: "#/components/parameters/Range" }]
+      responses:
+        "200":
+          description: Metrics
+          content: { application/json: { schema: { type: object, additionalProperties: true } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/workers/{id}/crash:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [Workers, Testing]
+      summary: Simulate a worker crash
+      description: |
+        The embedded worker stops heartbeating and abandons its jobs without
+        acknowledging them, exactly like a killed process. The monitor marks it
+        `DEGRADED`, then `OFFLINE`, and its jobs are re-queued when their leases
+        expire.
+      operationId: crashWorker
+      responses:
+        "202":
+          description: Crash simulated; recovery follows asynchronously
+          content: { application/json: { schema: { type: object, properties: { worker_id: { type: string }, status: { type: string, example: crashed } }, additionalProperties: true } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- schedules
+  /api/v1/schedules:
+    get:
+      tags: [Schedules]
+      summary: List schedules
+      operationId: listSchedules
+      responses:
+        "200":
+          description: Schedules
+          content:
+            application/json:
+              schema: { type: object, properties: { schedules: { type: array, items: { $ref: "#/components/schemas/Schedule" } } } }
+    post:
+      tags: [Schedules]
+      summary: Create a schedule
+      operationId: createSchedule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ScheduleInput" }
+            example: { name: nightly-report, queue: reports, job_type: report.generate, cron_expression: "0 2 * * *", timezone: Asia/Kolkata }
+      responses:
+        "201":
+          description: Created
+          content: { application/json: { schema: { $ref: "#/components/schemas/Schedule" } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/schedules/preview:
+    post:
+      tags: [Schedules]
+      summary: Describe a cron expression and list its next runs
+      operationId: previewSchedule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cron_expression]
+              properties:
+                cron_expression: { type: string, example: "*/15 9-17 * * mon-fri" }
+                timezone: { type: string, example: UTC }
+      responses:
+        "200":
+          description: Preview
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  description: { type: string, example: "Every 15 minutes, between 09:00 and 17:59, Monday through Friday" }
+                  next_runs: { type: array, items: { type: string, format: date-time } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/schedules/{id}:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [Schedules]
+      summary: Get a schedule with its recent jobs
+      operationId: getSchedule
+      responses:
+        "200":
+          description: Schedule
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  schedule: { $ref: "#/components/schemas/Schedule" }
+                  recent_jobs: { type: array, items: { $ref: "#/components/schemas/Job" } }
+                  total_jobs: { type: integer }
+                  next_runs: { type: [array, "null"], items: { type: string, format: date-time } }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Schedules]
+      summary: Update a schedule
+      operationId: updateSchedule
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ScheduleUpdate" }
+      responses:
+        "200":
+          description: Updated
+          content: { application/json: { schema: { $ref: "#/components/schemas/Schedule" } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Schedules]
+      summary: Delete a schedule
+      description: Jobs it already created are kept.
+      operationId: deleteSchedule
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/schedules/{id}/enable:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [Schedules]
+      summary: Enable a schedule
+      operationId: enableSchedule
+      responses:
+        "200": { description: Enabled, content: { application/json: { schema: { $ref: "#/components/schemas/Schedule" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/schedules/{id}/disable:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [Schedules]
+      summary: Disable a schedule
+      operationId: disableSchedule
+      responses:
+        "200": { description: Disabled, content: { application/json: { schema: { $ref: "#/components/schemas/Schedule" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/schedules/{id}/trigger:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [Schedules]
+      summary: Run a schedule now
+      description: Submits one job immediately. The regular timetable is unchanged.
+      operationId: triggerSchedule
+      responses:
+        "201": { description: The job, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/TooMany" }
+
+  # ---------------------------------------------------------------- analytics
+  /api/v1/analytics/overview:
+    get:
+      tags: [Analytics]
+      summary: Headline numbers for a window and the window before it
+      operationId: analyticsOverview
+      parameters: [{ $ref: "#/components/parameters/Range" }]
+      responses:
+        "200": { description: Overview, content: { application/json: { schema: { $ref: "#/components/schemas/Analytics" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/analytics/throughput:
+    get:
+      tags: [Analytics]
+      summary: Created, completed, failed and retried per time bucket
+      operationId: analyticsThroughput
+      parameters:
+        - { $ref: "#/components/parameters/Range" }
+        - { $ref: "#/components/parameters/AQueue" }
+        - { $ref: "#/components/parameters/AType" }
+        - { $ref: "#/components/parameters/AWorker" }
+      responses:
+        "200": { description: Throughput series, content: { application/json: { schema: { $ref: "#/components/schemas/Analytics" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/analytics/latency:
+    get:
+      tags: [Analytics]
+      summary: Run-time and queue-wait percentiles (p50/p95/p99)
+      operationId: analyticsLatency
+      parameters:
+        - { $ref: "#/components/parameters/Range" }
+        - { $ref: "#/components/parameters/AQueue" }
+        - { $ref: "#/components/parameters/AType" }
+        - { $ref: "#/components/parameters/AWorker" }
+      responses:
+        "200": { description: Latency, content: { application/json: { schema: { $ref: "#/components/schemas/Analytics" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/analytics/workers:
+    get:
+      tags: [Analytics]
+      summary: Worker utilisation over time and per worker
+      operationId: analyticsWorkers
+      parameters: [{ $ref: "#/components/parameters/Range" }]
+      responses:
+        "200": { description: Utilisation, content: { application/json: { schema: { $ref: "#/components/schemas/Analytics" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/analytics/failures:
+    get:
+      tags: [Analytics]
+      summary: Failures by category, type, queue and normalised error
+      operationId: analyticsFailures
+      parameters:
+        - { $ref: "#/components/parameters/Range" }
+        - { $ref: "#/components/parameters/AQueue" }
+        - { $ref: "#/components/parameters/AType" }
+      responses:
+        "200": { description: Failures, content: { application/json: { schema: { $ref: "#/components/schemas/Analytics" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/analytics/queue-depth:
+    get:
+      tags: [Analytics]
+      summary: Waiting and running jobs over time (sampled every 10 s)
+      operationId: analyticsQueueDepth
+      parameters:
+        - { $ref: "#/components/parameters/Range" }
+        - { $ref: "#/components/parameters/AQueue" }
+      responses:
+        "200": { description: Depth series, content: { application/json: { schema: { $ref: "#/components/schemas/Analytics" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/analytics/priorities:
+    get:
+      tags: [Analytics]
+      summary: Volume and queue wait per priority
+      operationId: analyticsPriorities
+      parameters: [{ $ref: "#/components/parameters/Range" }]
+      responses:
+        "200": { description: Per-priority rows, content: { application/json: { schema: { $ref: "#/components/schemas/Analytics" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- events
+  /api/v1/events:
+    get:
+      tags: [Events]
+      summary: Structured event log
+      description: Newest first. Page backwards with `before_id` set to the previous page's `next_before_id`.
+      operationId: listEvents
+      parameters:
+        - { name: severity, in: query, description: Comma-separated, style: form, explode: false, schema: { type: array, items: { type: string, enum: [debug, info, warn, error] } } }
+        - { name: component, in: query, schema: { type: string, enum: [api, worker, monitor, recovery, scheduler, queue, chaos, demo] } }
+        - { name: type, in: query, description: Event type prefix, e.g. `job.` or `worker.crashed`, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string } }
+        - { name: job_id, in: query, schema: { type: string } }
+        - { name: worker_id, in: query, schema: { type: string } }
+        - { name: queue, in: query, schema: { type: string } }
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: until, in: query, schema: { type: string, format: date-time } }
+        - { name: before_id, in: query, schema: { type: integer, format: int64 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+      responses:
+        "200":
+          description: Events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events: { type: array, items: { $ref: "#/components/schemas/Event" } }
+                  next_before_id: { type: integer, format: int64 }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/stream:
+    get:
+      tags: [Events]
+      summary: Live updates (Server-Sent Events)
+      description: |
+        A `text/event-stream` with:
+        - `event: event` frames: one `Event` each, with `id:` set to its ID.
+          Reconnect with `Last-Event-ID` to receive what you missed (up to 500).
+        - `event: stats` frames every 2 s: job counts, per-queue counts,
+          worker slots and chaos settings.
+        - A comment ping every 15 s.
+        A client that can't keep up is disconnected; reconnecting resumes it.
+      operationId: stream
+      parameters:
+        - { name: Last-Event-ID, in: header, schema: { type: integer, format: int64 } }
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+
+  # ---------------------------------------------------------------- testing
+  /api/v1/chaos/settings:
+    get:
+      tags: [Testing]
+      summary: Current fault injection
+      operationId: getChaos
+      responses:
+        "200": { description: Settings, content: { application/json: { schema: { $ref: "#/components/schemas/Chaos" } } } }
+    put:
+      tags: [Testing]
+      summary: Set fault injection for the demo handlers
+      operationId: putChaos
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/Chaos" } } }
+      responses:
+        "200": { description: Applied, content: { application/json: { schema: { $ref: "#/components/schemas/Chaos" } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/chaos/stall-db:
+    post:
+      tags: [Testing]
+      summary: Hold the database write lock
+      description: Blocks every write (submissions, claims, acknowledgements) for the duration, like a stalled disk. Nothing is lost; writes complete when it is released.
+      operationId: stallDB
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [duration_ms]
+              properties: { duration_ms: { type: integer, minimum: 1, maximum: 15000 } }
+      responses:
+        "202":
+          description: Stall started; it ends on its own after the duration
+          content: { application/json: { schema: { type: object, properties: { stalled_for_ms: { type: integer } } } } }
+        "400": { $ref: "#/components/responses/Error" }
+  /api/v1/demo/presets:
+    get:
+      tags: [Testing]
+      summary: Demo workload presets
+      operationId: demoPresets
+      responses:
+        "200":
+          description: Presets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  presets:
+                    type: array
+                    items: { type: object, properties: { name: { type: string }, description: { type: string } } }
+  /api/v1/demo/workload:
+    post:
+      tags: [Testing]
+      summary: Submit a demo workload
+      description: Creates the demo queues if needed and submits `count` jobs from the preset through the normal submission path.
+      operationId: demoWorkload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [preset, count]
+              properties:
+                preset: { type: string, example: mixed }
+                count: { type: integer, minimum: 1, maximum: 5000 }
+                priority: { $ref: "#/components/schemas/Priority" }
+                queue: { type: string, description: Send every job to this queue instead of the preset's. }
+      responses:
+        "200":
+          description: Outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  preset: { type: string }
+                  submitted: { type: integer }
+                  rejected: { type: integer }
+                  duration_ms: { type: integer }
+                  backpressure: { type: boolean }
+                  first_error: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+
+components:
+  parameters:
+    ID:
+      { name: id, in: path, required: true, schema: { type: string } }
+    QueueID:
+      { name: id, in: path, required: true, description: Queue ID or name, schema: { type: string } }
+    Limit:
+      { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 50 } }
+    Offset:
+      { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+    Order:
+      { name: order, in: query, schema: { type: string, enum: [asc, desc], default: desc } }
+    Status:
+      name: status
+      in: query
+      description: Comma-separated statuses
+      style: form
+      explode: false
+      schema: { type: array, items: { $ref: "#/components/schemas/JobStatus" } }
+    PriorityFilter:
+      name: priority
+      in: query
+      description: Comma-separated priorities
+      style: form
+      explode: false
+      schema: { type: array, items: { $ref: "#/components/schemas/Priority" } }
+    Range:
+      { name: range, in: query, schema: { type: string, enum: [5m, 15m, 1h, 6h, 24h, 7d], default: 1h } }
+    AQueue:
+      { name: queue, in: query, schema: { type: string } }
+    AType:
+      { name: type, in: query, schema: { type: string } }
+    AWorker:
+      { name: worker, in: query, schema: { type: string } }
+
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    TooMany:
+      description: Rate limited (`rate_limited`) or the queue is full (`backpressure`)
+      headers:
+        Retry-After: { description: Seconds to wait, schema: { type: integer } }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: { type: string, example: invalid_argument, description: "Stable machine-readable code, e.g. invalid_argument, not_found, conflict, backpressure, rate_limited" }
+            message: { type: string }
+            field: { type: string, description: The request field at fault, when there is one. }
+            request_id: { type: string }
+    Priority:
+      type: string
+      enum: [critical, high, normal, low]
+    JobStatus:
+      type: string
+      enum: [CREATED, SCHEDULED, QUEUED, PROCESSING, RETRYING, COMPLETED, FAILED, DEAD_LETTER, CANCELLED]
+    FailureCategory:
+      type: string
+      enum: [timeout, worker_lost, panic, no_handler, unrecoverable, retries_exhausted, error, cancelled]
+    SubmitJob:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string, maxLength: 200 }
+        type: { type: string, pattern: "^[a-z0-9][a-z0-9_.-]{0,99}$", description: Handler name, e.g. `email.send` }
+        queue: { type: string, default: default }
+        payload: { description: Any JSON value, up to QF_MAX_PAYLOAD_BYTES. }
+        priority: { $ref: "#/components/schemas/Priority" }
+        max_retries: { type: integer, minimum: 0, maximum: 25, default: 3 }
+        timeout: { type: integer, minimum: 1, description: Seconds per attempt }
+        run_at: { type: string, format: date-time, description: Start no earlier than this. }
+        delay_seconds: { type: integer, minimum: 0 }
+        idempotency_key: { type: string, maxLength: 200 }
+        retry:
+          type: object
+          properties:
+            strategy: { type: string, enum: [fixed, exponential, exponential_jitter], default: exponential }
+            base_delay_ms: { type: integer, minimum: 0 }
+        dead_letter: { type: boolean, default: true, description: When false, a job out of attempts ends FAILED instead of DEAD_LETTER. }
+    Job:
+      type: object
+      properties:
+        id: { type: string, example: job_01JH8Z6Q3W6X2Y9VJ4K7C5N1PE }
+        queue_id: { type: string }
+        queue: { type: string }
+        name: { type: string }
+        type: { type: string }
+        payload: {}
+        result: {}
+        priority: { $ref: "#/components/schemas/Priority" }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        max_attempts: { type: integer }
+        attempts: { type: integer }
+        attempt_budget: { type: integer }
+        timeout_seconds: { type: integer }
+        retry_strategy: { type: string }
+        retry_base_delay_ms: { type: integer }
+        dead_letter: { type: boolean }
+        idempotency_key: { type: string }
+        worker_id: { type: string }
+        last_error: { type: string }
+        lease_expires_at: { type: string, format: date-time, description: Set while a worker holds the job. }
+        cancel_requested: { type: boolean }
+        replay_of: { type: string }
+        schedule_id: { type: string }
+        run_at: { type: string, format: date-time }
+        enqueued_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        started_at: { type: string, format: date-time, description: Start of the first attempt. }
+        completed_at: { type: string, format: date-time }
+        duration_ms: { type: integer, description: Run time of the last finished attempt. }
+      additionalProperties: true
+    JobPage:
+      type: object
+      properties:
+        jobs: { type: array, items: { $ref: "#/components/schemas/Job" } }
+        total: { type: integer }
+        limit: { type: integer }
+        offset: { type: integer }
+    DLQJob:
+      allOf:
+        - { $ref: "#/components/schemas/Job" }
+        - type: object
+          properties:
+            last_attempt: { $ref: "#/components/schemas/Attempt" }
+            failure_category: { $ref: "#/components/schemas/FailureCategory" }
+    Attempt:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        job_id: { type: string }
+        attempt: { type: integer }
+        worker_id: { type: string }
+        status: { type: string, enum: [RUNNING, SUCCEEDED, FAILED, TIMED_OUT, ABANDONED, CANCELLED] }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+        duration_ms: { type: integer }
+        error_message: { type: string }
+        error_stack: { type: string }
+    WorkerAttempt:
+      allOf:
+        - { $ref: "#/components/schemas/Attempt" }
+        - type: object
+          properties:
+            job_name: { type: string }
+            job_type: { type: string }
+            queue: { type: string }
+            priority: { $ref: "#/components/schemas/Priority" }
+          additionalProperties: true
+    BulkResponse:
+      type: object
+      properties:
+        action: { type: string }
+        succeeded: { type: integer }
+        failed: { type: integer }
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              ok: { type: boolean }
+              new_id: { type: string, description: Set by replay. }
+              status: { type: string }
+              error: { type: string }
+    Count:
+      type: object
+      properties:
+        key: { type: string }
+        count: { type: integer }
+    QueueStats:
+      type: object
+      properties:
+        pending: { type: integer, description: Queued, scheduled and retrying }
+        queued: { type: integer }
+        scheduled: { type: integer }
+        retrying: { type: integer }
+        processing: { type: integer }
+        completed: { type: integer }
+        failed: { type: integer, description: Failed and dead letter }
+        cancelled: { type: integer }
+        total: { type: integer }
+    Queue:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        status: { type: string, enum: [ACTIVE, PAUSED] }
+        priority_policy: { type: string, enum: [strict, aging, weighted] }
+        max_concurrency: { type: integer, description: 0 = unlimited }
+        rate_limit_per_sec: { type: number, description: 0 = unlimited }
+        max_depth: { type: integer, description: Waiting jobs above which submissions get 429; 0 = unlimited }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        stats: { $ref: "#/components/schemas/QueueStats" }
+    QueueInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, pattern: "^[a-z0-9][a-z0-9._-]{0,62}$" }
+        description: { type: string }
+        priority_policy: { type: string, enum: [strict, aging, weighted], default: aging }
+        max_concurrency: { type: integer, minimum: 0 }
+        rate_limit_per_sec: { type: number, minimum: 0 }
+        max_depth: { type: integer, minimum: 0 }
+    QueueUpdate:
+      type: object
+      properties:
+        description: { type: string }
+        priority_policy: { type: string, enum: [strict, aging, weighted] }
+        max_concurrency: { type: integer, minimum: 0 }
+        rate_limit_per_sec: { type: number, minimum: 0 }
+        max_depth: { type: integer, minimum: 0 }
+    Worker:
+      type: object
+      properties:
+        id: { type: string }
+        hostname: { type: string }
+        pid: { type: integer }
+        mode: { type: string, enum: [embedded, standalone] }
+        status: { type: string, enum: [ONLINE, IDLE, BUSY, DEGRADED, OFFLINE] }
+        concurrency: { type: integer }
+        active_jobs: { type: integer }
+        jobs_completed: { type: integer }
+        jobs_failed: { type: integer }
+        last_heartbeat: { type: string, format: date-time }
+        started_at: { type: string, format: date-time }
+        stopped_at: { type: string, format: date-time }
+        cpu_percent: { type: number }
+        mem_bytes: { type: integer }
+        goroutines: { type: integer }
+        utilisation: { type: number, description: active_jobs / concurrency }
+        local: { type: boolean, description: Runs inside this api process. }
+        retiring: { type: boolean }
+        crashed: { type: boolean }
+    PoolWorker:
+      type: object
+      properties:
+        id: { type: string }
+        concurrency: { type: integer }
+        running: { type: integer }
+        retiring: { type: boolean }
+        crashed: { type: boolean }
+    Schedule:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        queue_id: { type: string }
+        queue: { type: string }
+        job_type: { type: string }
+        payload: {}
+        priority: { $ref: "#/components/schemas/Priority" }
+        max_attempts: { type: integer }
+        timeout_seconds: { type: integer }
+        cron_expression: { type: string }
+        timezone: { type: string }
+        enabled: { type: boolean }
+        next_run_at: { type: string, format: date-time }
+        last_run_at: { type: string, format: date-time }
+        last_job_id: { type: string }
+        last_error: { type: string }
+        fire_count: { type: integer }
+        description: { type: string, description: The cron expression in words. }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ScheduleInput:
+      type: object
+      required: [name, job_type, cron_expression]
+      properties:
+        name: { type: string }
+        queue: { type: string, default: default }
+        job_type: { type: string }
+        payload: {}
+        priority: { $ref: "#/components/schemas/Priority" }
+        max_retries: { type: integer, minimum: 0 }
+        timeout: { type: integer, minimum: 1 }
+        cron_expression: { type: string, description: "5-field cron or @hourly, @daily, @weekly, @monthly, @yearly" }
+        timezone: { type: string, default: UTC, description: IANA name }
+        enabled: { type: boolean, default: true }
+    ScheduleUpdate:
+      type: object
+      properties:
+        queue: { type: string }
+        job_type: { type: string }
+        payload: {}
+        priority: { $ref: "#/components/schemas/Priority" }
+        max_retries: { type: integer, minimum: 0 }
+        timeout: { type: integer, minimum: 1 }
+        cron_expression: { type: string }
+        timezone: { type: string }
+        enabled: { type: boolean }
+    Event:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        time: { type: string, format: date-time }
+        severity: { type: string, enum: [debug, info, warn, error] }
+        component: { type: string }
+        type: { type: string, example: job.completed }
+        message: { type: string }
+        job_id: { type: string }
+        worker_id: { type: string }
+        queue_id: { type: string }
+        metadata: { type: object, additionalProperties: true }
+    Chaos:
+      type: object
+      properties:
+        extra_latency_ms: { type: integer, minimum: 0, maximum: 60000 }
+        failure_rate: { type: number, minimum: 0, maximum: 1 }
+    Analytics:
+      type: object
+      description: |
+        Shapes differ per endpoint; every response carries `range` and, for
+        scans that hit the 50,000-row cap, `truncated: true`. Series are
+        arrays of points with a `time` field and about 60 buckets per range.
+      properties:
+        range: { type: string }
+        truncated: { type: boolean }
+      additionalProperties: true
+    SystemStatus:
+      type: object
+      properties:
+        status: { type: string }
+        version: { type: string }
+        started_at: { type: string, format: date-time }
+        uptime_seconds: { type: number }
+        database: { type: object, properties: { engine: { type: string }, ok: { type: boolean } } }
+        jobs: { type: object, properties: { total: { type: integer }, by_status: { type: object, additionalProperties: { type: integer } } } }
+        queues: { type: object, properties: { total: { type: integer }, paused: { type: integer } } }
+        engine:
+          type: object
+          properties:
+            embedded: { type: boolean }
+            workers: { type: integer }
+            concurrency: { type: integer }
+            pool: { type: array, items: { $ref: "#/components/schemas/PoolWorker" } }
+            dispatcher: { type: object, additionalProperties: true }
+            lease_ttl: { type: string }
+            heartbeat_interval: { type: string }
+            aging_interval: { type: string }
+        handler_types: { type: array, items: { type: string } }

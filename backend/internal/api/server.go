@@ -105,6 +105,8 @@ func New(d Deps, o Options) *Server {
 	r.GET("/health", s.health)
 	r.GET("/ready", s.ready)
 	r.GET("/metrics", s.prometheus)
+	r.GET("/api/openapi.json", s.openapiJSON)
+	r.GET("/api/openapi.yaml", s.openapiYAML)
 
 	v1 := r.Group("/api/v1")
 	{

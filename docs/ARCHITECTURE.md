@@ -7,7 +7,7 @@ needs (durable source of truth, compare-and-set ownership, leases with fencing
 tokens, heartbeats, at-least-once delivery), so Redis and PostgreSQL can be
 added later behind existing interfaces instead of by rewrite.
 
-> Status legend: ✅ implemented · 🔜 designed here, implemented in a later phase
+> Status legend: ✅ implemented. Every part of this design is implemented.
 > (see [DEVELOPMENT_STATUS.md](../DEVELOPMENT_STATUS.md)).
 
 ---
@@ -18,7 +18,7 @@ added later behind existing interfaces instead of by rewrite.
 flowchart LR
     subgraph Clients
         UI[React dashboard ✅<br/>served by the api from frontend/dist]
-        CLI[API clients · seed · k6]
+        CLI[API clients · seed · loadtest]
     end
 
     subgraph API["queueflow api process (go run ./cmd/api)"]
@@ -352,6 +352,29 @@ deregister workers (`OFFLINE`) → close the DB.
   ranges and paging are search parameters, so every view can be bookmarked
   and the back button works. Nothing is copied into a client-side store.
 
+### Implementation notes (Phase 6: verification)
+- **The write path is the ceiling, by design.** Measured per job: 0.28 ms to
+  accept and 0.72 ms to claim and acknowledge, on one SQLite writer. Jobs
+  shorter than a few milliseconds therefore top out at roughly 450–600 per
+  second on the reference machine, whatever the worker count. Jobs that do
+  real work scale with slots, at 92–98% efficiency. See
+  [BENCHMARKS.md](BENCHMARKS.md). The trade is deliberate: durability before
+  acknowledgement, and no external services.
+- **The API contract is tested, not just written.** `openapi.yaml` is
+  embedded in the binary and served at `/api/openapi.{json,yaml}`. A test
+  compares it with the router in both directions and resolves every `$ref`,
+  so the document can't silently drift from the code.
+- **Failure simulations assert the invariants, not the timings.** The tests
+  cover repeated crashes, a restart during backoff, a database stall and a
+  hard kill with restart. After each one they check that every job reached a
+  final state, that each has exactly one successful attempt, and that every
+  abandoned attempt ran on a worker that really died. Handler re-runs are
+  allowed and reported (at-least-once); a second acknowledged result is not.
+- **The load tester measures what a client sees.** It goes over HTTP, into
+  an isolated queue. It paces submissions on a shared schedule, so `-rate`
+  holds whatever `-c` is, and it takes latencies from each job's own
+  timestamps rather than from polling.
+
 ## 6. Sequence diagrams
 
 ### Job submission ✅
@@ -474,7 +497,7 @@ sequenceDiagram
 
 ## 8. Deliberate scope limits (prototype)
 - **Auth**: the revised prototype spec omits JWT/API keys. The API binds to
-  `127.0.0.1` by default. Authentication is planned for after Phase 6.
+  `127.0.0.1` by default. Authentication (API keys or JWT) is the first thing to add before exposing it beyond localhost.
 - **Race detector**: `go test -race` needs CGO/gcc, which is not installed on
   the dev machine. Concurrency tests instead assert invariants (single winner,
   single row) under real contention.

@@ -14,7 +14,7 @@ import (
 	"queueflow/internal/store"
 )
 
-func registerWorker(t *testing.T, db *DB, id string) {
+func registerWorker(t testing.TB, db *DB, id string) {
 	t.Helper()
 	if err := db.RegisterWorker(context.Background(), &domain.Worker{ID: id, Hostname: "test", PID: os.Getpid(),
 		Mode: "embedded", Concurrency: 4}); err != nil {

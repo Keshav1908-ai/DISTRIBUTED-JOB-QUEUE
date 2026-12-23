@@ -11,7 +11,7 @@ _Last updated: 2026-12-23_
 | 3 | Retry/backoff, cancellation, timeouts, DLQ, lease reaper, startup recovery, graceful shutdown | ✅ Complete |
 | 4 | Remaining REST endpoints (retry/replay/delete, workers, DLQ, schedules + cron, analytics, worker scaling, chaos actions) + SSE + `max_depth` backpressure | ✅ Complete |
 | 5 | React dashboard (QueueFlow): all pages, live updates, chaos/testing panel | ✅ Complete |
-| 6 | Integration & failure tests, load-test script, benchmark report, docs polish | ⏭ Next |
+| 6 | Integration & failure tests, load-test script, benchmark report, OpenAPI, docs polish | ✅ Complete |
 
 ## Completed modules
 
@@ -106,9 +106,27 @@ _Last updated: 2026-12-23_
   - Motion is used only for arriving events and the bulk-action bar, and respects reduced-motion settings.
 - **Performance**: each page is its own lazily loaded chunk; the app shell is 151 KB gzip and charts 122 KB gzip.
 
-## Pending modules
+### Phase 6: verification, performance and documentation
+- **Load tester** (`cmd/loadtest`): plain Go, no k6.
+  - It submits over HTTP into its own `loadtest-<time>` queue, which is deleted afterwards.
+  - Submissions are paced on a shared schedule (`-rate`) across `-c` clients, so the aggregate rate is exact.
+  - It waits for every job to finish, then reads each job's own timestamps to report submit latency, queue wait and end-to-end p50/p95/p99, wait by priority, throughput and retries.
+  - `-crash-after` kills the busiest embedded worker mid-run and reports how its jobs were recovered. `-json` saves the result.
+  - `429` responses are split into rate-limited and backpressure.
+- **Benchmarks** ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)): capacity at 1–8 workers, scaling with real work, steady load, the three priority policies under sustained overload, retries, crash recovery, and component micro-benchmarks. All are real runs on the reference machine with reproduction commands. Headline: about 1 ms of SQLite write time per job is the ceiling for very short jobs; jobs that do real work scale with slots at 92–98% efficiency.
+- **OpenAPI 3.1** (`internal/api/openapi.yaml`): every endpoint, parameter, request body, response and error, with the status codes the handlers actually return. It is embedded and served at `/api/openapi.json` and `/api/openapi.yaml`. A contract test fails if the router and the document disagree in either direction, or if a `$ref` doesn't resolve. `goccy/go-yaml` (already in the module graph through Gin) converts it to JSON; no new download.
+- **Failure simulations** (`internal/engine/failure_test.go`): repeated crashes under load, a restart during retry backoff, a database stall during a burst, and a hard kill of every worker followed by a restart. Each asserts that every job reaches a final state with exactly one successful attempt, and that every abandoned attempt belongs to a worker that died.
+- **Micro-benchmarks**: dispatcher, SQLite submit (serial and parallel), claim and acknowledge, cron next run.
+- **Docs**: [docs/DEMO.md](docs/DEMO.md) (a 10-minute walkthrough), README sections for load testing and the API contract, architecture notes. `go.mod` now marks the three direct dependencies (Gin, SQLite, YAML) as direct.
 
-- **Phase 6**: load-test script, benchmark report, OpenAPI spec, more failure simulations, docs polish.
+## Possible next steps
+
+The planned scope is complete. Natural extensions, in rough order of value:
+
+1. **Authentication**: API keys or JWT, before exposing the API beyond `127.0.0.1`.
+2. **Group commit** for acknowledgements, to raise the short-job ceiling (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#what-would-raise-the-ceiling)).
+3. **PostgreSQL and Redis backends** behind the existing `store.Store` and `queue.QueueBackend` interfaces, for multiple machines.
+4. **Browser tests** for the dashboard (Playwright), once installing a browser runtime is acceptable.
 
 ## Known issues / limitations
 
@@ -120,12 +138,14 @@ _Last updated: 2026-12-23_
 - No authentication (the API binds to `127.0.0.1` by default).
 - Analytics scan at most 50,000 rows per query (`metrics.MaxRows`). Results over that are flagged `truncated: true`. Pre-aggregated rollups would be the next step at higher volumes.
 - The rate limiter and the SSE hub are in-memory and per process, which suits the single-node design.
+- **Short-job ceiling**: jobs of a few milliseconds top out at roughly 450–600/s on the reference machine, because every job needs about 1 ms of serialised SQLite writes. Longer jobs are limited by worker slots instead.
+- **A database stall longer than the lease** (`QF_LEASE_TTL`, 15 s; the chaos stall is capped at 15 s) can expire leases and re-run jobs. Fencing keeps that safe, with no double acknowledgement, but the handlers run again.
 - The dashboard has no automated browser tests. It was checked by rendering every page headlessly against a live server (below), and its logic (formatting, event merging, API error mapping) has unit tests.
 - Failure categories of historical attempts are derived from the attempt outcome and the error text the pool writes. A handler's own wording (for example "timed out") is deliberately not trusted.
 
 ## Tests executed
 
-`cd backend && go vet ./... && go test ./...`: all packages pass (full suite run twice in a row). The stream suite was repeated 15× and the two engine throughput tests 5× without failure.
+`cd backend && go vet ./... && go test ./...`: all packages pass. The stream suite was repeated 15×, the two engine throughput tests 5× and the four failure simulations 5× without failure.
 
 `cd frontend && npm run typecheck && npm test && npm run build`: typecheck clean, 16 unit tests pass, and the production build succeeds without size warnings.
 
@@ -135,12 +155,14 @@ _Last updated: 2026-12-23_
 | `store/sqlite` | migrations; idempotency (50 concurrent submissions → 1 row); CAS (20 claimers → 1 winner); **fencing** (wrong-token renew/finish and double ack rejected); retry, promote and refund history; **`ClaimNext` across two DB handles: 8 claimers, 300 jobs, each claimed exactly once**; pause, concurrency and aging in SQL; cancel (queued, processing, completed); stale-worker detection and recovery; queue lifecycle; event filters |
 | `queue` | strict, aging (a starved low-priority job wins, a fresh one doesn't jump the queue), weighted exact shares (80/40/20/10 of 150), pause/resume wake-up, max concurrency, rate limit timing, dedupe, buffer bound, **32 concurrent poppers × 5,000 jobs, each popped once** |
 | `retry` | SRS delays (2s/4s/8s), cap, overflow, jitter bounds, decision rules |
-| `engine` (integration, real SQLite + workers) | **400 jobs × (4 workers × 8 slots): each executed exactly once**; retry then success with attempt history and stacks; DLQ vs `FAILED`; permanent error, panic and unknown type; timeout and grace period; cancelling running and queued jobs; strict priority order and pause; **worker crash → OFFLINE → recovered → completed by another worker**; **restart recovers a job leased for 1 h immediately**; graceful drain vs release at the deadline; **standalone pollers on separate DB handles: 200 jobs, each executed once**; resize; delayed job never runs early; **analytics, samples and Prometheus output checked against a real run**; `AddLoop` |
+| `engine` (integration, real SQLite + workers) | **400 jobs × (4 workers × 8 slots): each executed exactly once**; retry then success with attempt history and stacks; DLQ vs `FAILED`; permanent error, panic and unknown type; timeout and grace period; cancelling running and queued jobs; strict priority order and pause; **worker crash → OFFLINE → recovered → completed by another worker**; **restart recovers a job leased for 1 h immediately**; graceful drain vs release at the deadline; **standalone pollers on separate DB handles: 200 jobs, each executed once**; resize; delayed job never runs early; **analytics, samples and Prometheus output checked against a real run**; `AddLoop`; **failure simulations**: 4 successive crashes under a 120-job backlog, a restart during a 1.5 s retry backoff (honoured, not forgotten), 200 submissions during an 800 ms write stall (all accepted, each job run once), and a hard kill of every worker mid-burst followed by a restart (in-flight jobs recovered at startup). In every case each job has exactly one successful attempt, and abandoned attempts appear only on dead workers. |
 | `scheduler` | cron parsing, edge cases and DST; due schedule fires once; **3 h of missed per-minute windows → exactly 1 job**; **8 concurrent ticks on 2 DB handles → exactly 1 job**; disabled schedules; validation; timezone-correct next runs |
 | `metrics` | failure classification (handler text is not mistaken for a timeout), range bucketing, percentiles, error-key normalisation |
 | `stream` | tails events and sends stats; `Last-Event-ID` backfill; a slow subscriber is dropped while a fast one keeps its stream; a new subscriber never receives history, however late the hub's cursor is |
 | `api` | endpoints, validation, idempotency, CORS, 200 concurrent HTTP submissions; DLQ categories, filters, summary, retry, replay, bulk delete; job bulk ops; schedules CRUD, preview, trigger; **backpressure 429 (global and per-queue)**; **rate limit 429, including spoofed `X-Forwarded-For`**; chaos validation; demo workload; analytics; `/metrics`; **a real SSE connection receiving stats and a live `job.created` event**; dashboard serving (SPA fallback, immutable assets, CSP, missing asset 404, path traversal, API 404s unchanged, API-only when not built) |
 | `config` | .env parsing incl. inline comments and quotes, precedence, validation |
+| `cmd/loadtest` | nearest-rank percentiles, the result summary (counts, drain time, throughput, per-priority waits), flag validation |
+| `api` (contract) | **the OpenAPI document matches the router in both directions**, every `$ref` resolves, the spec is served as JSON and YAML |
 | `frontend` (Vitest) | number, duration, axis and time formatting; live event merging (dedupe, order, cap) and which queries an event invalidates; API error mapping including `429` with `Retry-After` |
 
 **Phase 4 live smoke run** (real binary, 3 → 5 embedded workers, 2026-12-23):
@@ -167,11 +189,3 @@ _Last updated: 2026-12-23_
 - Two flaky tests were fixed along the way:
   - **SSE**: a subscriber that connected before the hub's first cursor read could receive old events. Each subscriber now starts at the event head when it connects (or after its `Last-Event-ID`). Events written while it registers are replayed, not lost.
   - **Engine**: the two "nothing fails, so each job runs once" tests used a 600 ms lease. With 400 concurrent submissions on one SQLite writer, an acknowledgement could wait longer than that. The lease then expired, the reaper re-queued the job, the late acknowledgement was rejected by the fencing token, and the job ran a second time. That is correct at-least-once recovery, but not what those tests measure, so they now use a 10 s lease. The crash and recovery tests keep the short timings.
-
-## Next implementation steps (Phase 6)
-
-1. Load-test script (pure Go, no k6 needed) that submits at a target rate, records submit latency and end-to-end completion, and reports throughput and p50/p95/p99.
-2. Benchmark report (`docs/BENCHMARKS.md`) from real runs: worker counts × concurrency, priority policies, SQLite write ceiling, recovery time after a crash.
-3. OpenAPI 3 spec for every endpoint, served at `/api/openapi.json`.
-4. More failure simulations as automated tests: repeated crashes, crash during retry backoff, DB stall during a burst, restart under load.
-5. Docs polish: a getting-started walkthrough of the dashboard and a demo script.

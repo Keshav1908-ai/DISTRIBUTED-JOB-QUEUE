@@ -14,7 +14,7 @@ import (
 	"queueflow/internal/store"
 )
 
-func openTest(t *testing.T) *DB {
+func openTest(t testing.TB) *DB {
 	t.Helper()
 	db, err := Open(context.Background(), filepath.Join(t.TempDir(), "q & test", "test.db"), Options{})
 	if err != nil {

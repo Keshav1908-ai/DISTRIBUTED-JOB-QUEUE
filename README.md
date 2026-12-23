@@ -7,14 +7,21 @@ cloud services. Persistence is a single SQLite file through a pure-Go driver
 (no CGO). The architecture keeps Redis and PostgreSQL as drop-in upgrades
 behind interfaces.
 
-> **Status:** Phases 1–5 of 6 are complete: the backend (priority
-> scheduling, concurrent workers, retries, a DLQ, cancellation, timeouts,
-> crash recovery, cron schedules, analytics, Prometheus metrics, a live SSE
-> stream, backpressure, chaos controls) and the live dashboard. Phase 6 adds
-> load testing, benchmarks and an OpenAPI spec. See
-> [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) for progress and
-> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, the
-> concurrency decisions and the sequence diagrams.
+> **Status:** complete. The project includes:
+> - priority scheduling, concurrent workers, retries, a DLQ, cancellation,
+>   timeouts and crash recovery;
+> - cron schedules, analytics, Prometheus metrics, a live SSE stream,
+>   backpressure and chaos controls;
+> - a live dashboard;
+> - a load-test tool, measured benchmarks, an OpenAPI contract and automated
+>   failure simulations.
+>
+> More documentation:
+> - [docs/DEMO.md](docs/DEMO.md): a 10-minute walkthrough.
+> - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): measured performance.
+> - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the design, concurrency
+>   decisions and sequence diagrams.
+> - [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md): what was built and tested.
 
 ## Requirements
 
@@ -96,6 +103,26 @@ The demo handlers simulate work. Payload fields control them: `duration_ms`,
 `demo.flaky`, `demo.always_fail`, `demo.long_running`, `demo.timeout`,
 `demo.panic`, `demo.permanent_fail`.
 
+### Load test
+
+```bash
+cd backend
+go run ./cmd/loadtest -n 2000 -rate 300          # 2,000 jobs at 300/s
+go run ./cmd/loadtest -n 5000 -rate 0 -c 32 -workers 8 -json run.json
+go run ./cmd/loadtest -n 300 -work-ms 1500 -crash-after 2s   # kill a busy worker mid-run
+```
+
+The tool submits through the public API into its own queue, waits for every
+job to finish, and reports:
+- submit latency;
+- queue wait and end-to-end p50/p95/p99, with wait broken down by priority;
+- throughput, retries and, with `-crash-after`, how the crashed worker's jobs
+  were recovered.
+
+`go run ./cmd/loadtest -h` lists the options. The server's per-IP rate limit
+applies to it, so start the server with `QF_API_RATE_LIMIT=0` to measure raw
+capacity. Results are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
 ### Try the API
 
 ```bash
@@ -126,6 +153,7 @@ curl  http://127.0.0.1:8080/api/v1/system/status
 | `GET /api/v1/stream` | Server-Sent Events: live `event` frames (resumable with `Last-Event-ID`) and `stats` snapshots |
 | `GET/PUT /api/v1/chaos/settings`, `POST /chaos/stall-db`, `GET /demo/presets`, `POST /demo/workload` | Fault injection (extra latency, failure rate, DB writer stall) and demo workload presets |
 | `GET /metrics` | Prometheus text format |
+| `GET /api/openapi.json` · `/api/openapi.yaml` | The OpenAPI 3.1 contract for every endpoint (load it in any OpenAPI viewer or client generator) |
 | `GET /health` · `/ready` · `/api/v1/system/status` | Liveness, readiness, system overview (including the live worker pool and dispatcher state) |
 | `GET /` and any other page path | The dashboard, when `frontend/dist` has been built |
 
@@ -144,6 +172,16 @@ npm run typecheck
 npm test
 ```
 
+The Go suite includes failure simulations (`internal/engine/failure_test.go`):
+- repeated worker crashes under load;
+- a restart during retry backoff;
+- a database stall during a burst;
+- a hard kill of the whole process, then a restart.
+
+Each checks that no job is lost and none completes twice. A contract test
+fails if a route is added without updating the OpenAPI document.
+Micro-benchmarks: `go test -run '^$' -bench . ./internal/queue ./internal/store/sqlite ./internal/scheduler`.
+
 ## Layout
 
 ```
@@ -151,6 +189,7 @@ backend/
   cmd/api            server: API + control plane + embedded workers
   cmd/worker         standalone worker process
   cmd/seed           demo workload generator
+  cmd/loadtest       load generator and latency/throughput report
   internal/domain    entities, state machine, priorities
   internal/store     repository interfaces (+ sqlite/ implementation, migrations)
   internal/queue     QueueBackend + in-memory priority dispatcher
@@ -164,12 +203,14 @@ backend/
   internal/handlers  demo job handlers, chaos knobs, workload presets
   internal/jobs      submission, validation, idempotency, cancellation
   internal/queues    queue management
-  internal/api       Gin router, middleware, handlers
+  internal/api       Gin router, middleware, handlers, openapi.yaml, dashboard serving
 frontend/
   src/pages          one file per page (lazily loaded)
   src/components     layout, slot board, charts, tables, dialogs, ui/ primitives
   src/lib            typed API client, live stream, hooks, formatting, theme
 docs/ARCHITECTURE.md design, decisions, diagrams
+docs/BENCHMARKS.md   measured throughput, latency, priorities, recovery
+docs/DEMO.md         10-minute walkthrough
 ```
 
 ## Delivery guarantee
