@@ -1,0 +1,22 @@
+# Local data & secrets
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+.env
+backend/.env
+
+# Build output
+*.exe
+backend/bin/
+dist/
+
+# Frontend
+node_modules/
+frontend/dist/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

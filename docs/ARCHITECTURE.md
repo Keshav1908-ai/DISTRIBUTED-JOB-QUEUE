@@ -1,0 +1,406 @@
+# QueueFlow Architecture
+
+QueueFlow is a job processing engine that runs entirely on one machine with no
+external services: **Go + Gin + SQLite (pure-Go driver) + in-process
+coordination**. It is built around the same contracts a distributed deployment
+needs (durable source of truth, compare-and-set ownership, leases with fencing
+tokens, heartbeats, at-least-once delivery), so Redis and PostgreSQL can be
+added later behind existing interfaces instead of by rewrite.
+
+> Status legend: ✅ implemented · 🔜 designed here, implemented in a later phase
+> (see [DEVELOPMENT_STATUS.md](../DEVELOPMENT_STATUS.md)).
+
+---
+
+## 1. Component diagram
+
+```mermaid
+flowchart LR
+    subgraph Clients
+        UI[React dashboard<br/>Vite · Tailwind · shadcn]
+        CLI[API clients · seed · k6]
+    end
+
+    subgraph API["queueflow api process (go run ./cmd/api)"]
+        GIN[Gin REST API ✅<br/>validation · idempotency · CORS]
+        SSE[SSE hub 🔜]
+        JS[Job service ✅]
+        QS[Queue service ✅]
+        DISP[Dispatcher 🔜<br/>per-queue priority heaps · aging]
+        SCHED[Scheduler 🔜<br/>delayed · retry backoff · cron]
+        POOL[Embedded worker pool 🔜<br/>N workers × concurrency]
+        MON[Monitor 🔜<br/>heartbeats · lease reaper]
+        MET[Metrics collector 🔜]
+    end
+
+    EXT[Standalone worker process 🔜<br/>go run ./cmd/worker]
+    DB[(SQLite file · WAL ✅<br/>source of truth)]
+
+    UI -- REST --> GIN
+    UI -- EventSource --> SSE
+    CLI -- REST --> GIN
+    GIN --> JS & QS
+    JS -- "1 commit" --> DB
+    JS -- "2 notify" --> DISP
+    SCHED -- "promote due jobs" --> DB
+    SCHED --> DISP
+    DISP -- "job IDs (bounded chan)" --> POOL
+    POOL -- "claim CAS · renew · ack (fenced)" --> DB
+    EXT -- "claim CAS · renew · ack (fenced)" --> DB
+    MON -- "expire leases · mark workers" --> DB
+    POOL & MON & JS -- events --> SSE
+    MET --> GIN
+```
+
+**Process layout.** One `api` process contains everything by default
+(`QF_EMBEDDED_WORKERS=true`). Optional standalone `worker` processes open the same
+SQLite file and coordinate through it; SQLite's WAL file locking makes the
+claim/ack statements safe across processes. That gives a real "kill a worker
+process" demonstration with no Redis.
+
+## 2. Package layout
+
+```
+backend/
+  cmd/api        server entry point ✅
+  cmd/seed       demo workload generator (uses the public API) ✅
+  cmd/worker     standalone worker 🔜
+  internal/
+    domain       entities, state machine, priorities, IDs, errors ✅
+    store        repository interfaces (the upgrade seam) ✅
+    store/sqlite SQLite implementation + embedded migrations ✅
+    jobs         submission, validation, idempotency ✅
+    queues       queue config, pause/resume, safe delete ✅
+    api          Gin router, middleware, error envelope ✅
+    config       env + .env loading ✅
+    logging      slog JSON/text logger ✅
+    queue        QueueBackend interface + in-memory dispatcher 🔜
+    worker       WorkerRegistry, pool, handlers, heartbeats 🔜
+    scheduler    Scheduler interface, delayed/cron promotion 🔜
+    retry        backoff policies 🔜
+    metrics      MetricsCollector interface + in-memory impl 🔜
+    events       SSE broadcast hub 🔜
+```
+
+### Upgrade interfaces
+
+| Interface | Prototype implementation | Future implementation |
+|---|---|---|
+| `store.JobRepository`, `QueueRepository`, `EventRepository` ✅ | SQLite | PostgreSQL (same SQL shape; `SELECT … FOR UPDATE SKIP LOCKED` for claims) |
+| `queue.QueueBackend` 🔜 | in-memory heaps, rebuilt from SQLite | Redis sorted sets + Lua claim scripts |
+| `worker.WorkerRegistry` 🔜 | SQLite `workers` table + in-memory view | Redis keys with TTL |
+| `scheduler.Scheduler` 🔜 | in-process ticker over SQLite | leader-elected scheduler |
+| `metrics.MetricsCollector` 🔜 | in-memory histograms + SQL aggregates | Prometheus / OpenTelemetry |
+
+## 3. Data model
+
+All timestamps are `INTEGER` unix milliseconds UTC. The schema is in
+[`backend/internal/store/sqlite/migrations`](../backend/internal/store/sqlite/migrations).
+
+| Table | Purpose | Key indexes |
+|---|---|---|
+| `queues` | name, status (ACTIVE/PAUSED), priority policy, max concurrency, rate limit, max depth | `UNIQUE(name)` |
+| `jobs` | the durable job record including lease fields (`worker_id`, `lease_token`, `lease_expires_at`) | dispatch `(status, priority, run_at, created_at)`; lease `(status, lease_expires_at)`; partial `UNIQUE(idempotency_key)` |
+| `job_attempts` | one row per execution attempt (worker, timings, outcome, error, stack) | `UNIQUE(job_id, attempt_number)` |
+| `events` | append-only log that serves both the per-job timeline and the system event log | `(job_id, id)`, `(created_at)`, `(worker_id, id)` |
+| `workers` | registration, status, counters, last heartbeat | `(status, last_heartbeat)` |
+| `schedules` | cron definitions with next/last run | `(enabled, next_run_at)` |
+
+The SRS lists `job_events`; it is generalised to `events` so the Event Logs page
+and the job timeline read the same records.
+
+## 4. Job state machine ✅
+
+```mermaid
+stateDiagram-v2
+    [*] --> CREATED
+    CREATED --> QUEUED
+    CREATED --> SCHEDULED: run_at in the future
+    SCHEDULED --> QUEUED: due (scheduler)
+    QUEUED --> PROCESSING: claim (CAS + lease)
+    PROCESSING --> COMPLETED: ack with valid lease token
+    PROCESSING --> RETRYING: failure, attempts remain
+    RETRYING --> QUEUED: backoff elapsed
+    PROCESSING --> QUEUED: lease expired, attempts remain
+    PROCESSING --> DEAD_LETTER: attempts exhausted / unrecoverable
+    PROCESSING --> FAILED: attempts exhausted, dead_letter=false
+    RETRYING --> DEAD_LETTER
+    DEAD_LETTER --> QUEUED: operator retry
+    FAILED --> QUEUED: operator retry
+    CREATED --> CANCELLED
+    SCHEDULED --> CANCELLED
+    QUEUED --> CANCELLED
+    RETRYING --> CANCELLED
+    PROCESSING --> CANCELLED: handler honours cancel signal
+    COMPLETED --> [*]
+    CANCELLED --> [*]
+```
+
+The table lives in one place (`domain/status.go`). Repositories never accept a
+target status directly: they derive the legal source states with
+`domain.SourcesOf(to)` and issue
+
+```sql
+UPDATE jobs SET status = :to, ... WHERE id = :id AND status IN (:legal_sources)
+```
+
+Zero affected rows means the caller lost a race or asked for an illegal edge,
+and the result is a `ConflictError` that carries the current status. A
+`COMPLETED` job therefore cannot return to `QUEUED`. Tests cover this
+(`TestTransitionCompareAndSet`, `TestTerminalStatesHaveNoAutomaticExits`).
+*Replay* always creates a **new** job (`replay_of` → original) so history is
+never rewritten.
+
+## 5. Critical concurrency & reliability decisions
+
+### D1. SQLite is the source of truth; memory is a rebuildable index ✅/🔜
+Submission commits the job **and** its `job.created`/`job.queued` events in one
+transaction, and only then notifies the dispatcher (`jobs.Enqueuer`). If the
+process dies between commit and notify, nothing is lost. Startup recovery and a
+periodic reconcile sweep reload `QUEUED` jobs from SQLite. The in-memory heap is
+never the only copy of a job.
+
+### D2. Single-writer SQLite connection ✅
+SQLite permits one writer at a time. The store opens **two pools**:
+- **writer**: exactly 1 connection, `_txlock=immediate` (`BEGIN IMMEDIATE`).
+  Writes queue in Go rather than spinning on `SQLITE_BUSY`, and
+  read-then-write transactions such as idempotency checks cannot deadlock on
+  lock upgrade.
+- **reader**: N `query_only` connections. In WAL mode readers never block the
+  writer.
+
+`synchronous=NORMAL` in WAL mode is crash-safe for the database file. A power
+loss can lose the last few transactions but cannot corrupt the database. A
+`kill -9` of the process loses nothing that was committed.
+
+### D3. Claiming is a compare-and-set, not GET-then-SET 🔜
+Two independent layers prevent double execution:
+1. **Dispatcher** (in-process): a mutex-guarded heap hands each job ID to one
+   worker goroutine over a bounded channel.
+2. **Database CAS** (authoritative, also across processes):
+   ```sql
+   UPDATE jobs SET status='PROCESSING', worker_id=?, lease_token=?, lease_expires_at=?,
+          attempts = attempts + 1, started_at = COALESCE(started_at, ?)
+   WHERE id = ? AND status = 'QUEUED'
+   RETURNING ...
+   ```
+   The `job_attempts` row is inserted in the same transaction. Standalone
+   workers that have no dispatcher pick the next job inside a single statement
+   (`WHERE id = (SELECT … ORDER BY priority, run_at LIMIT 1) AND status='QUEUED'`),
+   which is atomic under SQLite's write lock.
+
+If the dispatcher ever delivered a job twice, the second claim affects 0 rows
+and is dropped. `TestTransitionCompareAndSet` already shows 20 racing goroutines
+producing exactly one winner.
+
+### D4. Leases with fencing tokens 🔜
+Every claim mints a random `lease_token`. While the handler runs, the worker
+renews the lease every `lease/3`. **Every** later write by that worker (renew,
+ack, fail, cancel-ack) includes `AND lease_token = ?`. If a worker stalls, its
+lease expires and the job is recovered and re-claimed with a new token. When the
+stale worker wakes up, its ack affects 0 rows, is rejected, and is logged as
+`job.stale_ack_rejected`. A worker can never complete a job it no longer owns.
+
+### D5. Heartbeats and failure detection 🔜
+Workers upsert `workers.last_heartbeat` every `QF_HEARTBEAT_INTERVAL` (default
+2s). The monitor marks a worker `DEGRADED` after 3 missed intervals and `OFFLINE`
+after 6. A lease reaper (1s tick) moves `PROCESSING` jobs with
+`lease_expires_at < now` back to `QUEUED`, or to `DEAD_LETTER` if attempts are
+exhausted, and marks the attempt `ABANDONED`.
+
+### D6. Startup recovery 🔜
+On boot: (1) mark workers from previous runs `OFFLINE`; (2) recover
+`PROCESSING` jobs whose lease belongs to a worker that is no longer alive.
+Embedded workers die with the process, so their jobs are recovered immediately.
+Jobs held by standalone workers wait for lease expiry. (3) Load
+`QUEUED`/`RETRYING`/`SCHEDULED` jobs into the dispatcher and scheduler
+indexes.
+
+### D7. Priority scheduling without starvation 🔜
+Each queue has a heap ordered by *effective priority*, then `run_at`, then ID.
+The policy is set per queue:
+- `strict`: the rank is used as-is.
+- `aging` (default): `effective = max(0, rank − ⌊wait / aging_interval⌋)`. A
+  low-priority job that has waited 3 intervals competes as critical, which
+  bounds starvation.
+- `weighted`: levels are served round-robin with weights 8:4:2:1.
+
+Across queues the dispatcher round-robins over active (non-paused) queues while
+respecting each queue's `max_concurrency` and token-bucket `rate_limit_per_sec`.
+
+### D8. Retries and backoff 🔜
+`delay(n) = base × 2^(n−1)`, capped at 5 minutes. `fixed` uses `base`;
+`exponential_jitter` uses *equal jitter* (`d/2 + rand(0, d/2)`) to avoid
+thundering herds while keeping a floor. A failed attempt moves the job
+`PROCESSING → RETRYING` with `run_at = now + delay`. The scheduler moves it back
+to `QUEUED` when due. Once attempts are exhausted the job moves to `DEAD_LETTER`
+(or `FAILED` if `dead_letter=false`). Handlers can return a *permanent* error to
+skip straight to the DLQ.
+
+### D9. Timeouts and cooperative cancellation 🔜
+Each attempt runs under `context.WithTimeout(timeout_seconds)`. Go cannot kill a
+goroutine, so on timeout the attempt is recorded as `TIMED_OUT`, the retry
+policy is applied, and the lease is released. A handler that ignores its
+context keeps its concurrency slot until it returns, which stops runaway
+goroutines from piling up. Cancelling a `PROCESSING` job sets
+`cancel_requested=1`. The worker sees the flag on its next lease renewal and
+cancels the handler context. A handler that returns `context.Canceled` ends the
+job as `CANCELLED`.
+
+### D10. Delivery guarantee: at-least-once, never "exactly-once"
+A handler can complete its side effect and crash before the ack commits. The
+lease then expires and the job runs again. QueueFlow therefore guarantees
+**at-least-once** execution. Handlers receive the job ID, attempt number and
+idempotency key so they can deduplicate side effects (e.g. pass the job ID as
+the payment provider's idempotency key, or use `INSERT … ON CONFLICT DO NOTHING`).
+
+### D11. Submission idempotency ✅
+`Idempotency-Key` (header or body). Inside the write transaction: look up the
+key. If it is found with the same request fingerprint (SHA-256 of queue, name,
+type, canonical payload, priority and retry settings), the existing job is
+returned with `200` and `Idempotent-Replayed: true`. If the fingerprint
+differs, the response is `422 idempotency_mismatch`. A partial unique index
+backs this up. `TestIdempotencyUnderConcurrency` fires 50 concurrent
+submissions with one key and asserts 1 row and 1 creator.
+
+### D12. Backpressure 🔜
+- per-queue `max_depth`: submissions get `429` once pending ≥ depth
+- per-queue `max_concurrency` and token-bucket rate limits at dispatch
+- bounded dispatcher → worker channels
+- global worker concurrency (`QF_WORKERS × QF_WORKER_CONCURRENCY`)
+
+### D13. Graceful shutdown 🔜
+On SIGINT/SIGTERM: stop the HTTP listener ✅ → stop claiming → let in-flight jobs
+finish within `QF_SHUTDOWN_TIMEOUT` while leases keep renewing → ack completed
+jobs → release unfinished leases (back to `QUEUED`, attempt `ABANDONED`) →
+deregister workers (`OFFLINE`) → close the DB.
+
+## 6. Sequence diagrams
+
+### Job submission ✅
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API (Gin)
+    participant S as Job service
+    participant DB as SQLite (writer)
+    participant D as Dispatcher
+    C->>A: POST /api/v1/jobs (Idempotency-Key)
+    A->>A: strict JSON decode, size limit
+    A->>S: Submit(req)
+    S->>S: validate, defaults, canonical payload, request hash
+    S->>DB: BEGIN IMMEDIATE
+    alt key exists, same hash
+        DB-->>S: existing job
+        S-->>A: existing (created=false)
+        A-->>C: 200 + Idempotent-Replayed
+    else key exists, different hash
+        S-->>A: ErrIdempotencyMismatch
+        A-->>C: 422
+    else new
+        S->>DB: INSERT job + events (job.created, job.queued|scheduled)
+        S->>DB: COMMIT
+        S->>D: Enqueue(job) [only after commit, only if QUEUED]
+        A-->>C: 201 + Location
+    end
+```
+
+### Job execution 🔜
+```mermaid
+sequenceDiagram
+    participant D as Dispatcher
+    participant W as Worker goroutine
+    participant DB as SQLite
+    participant H as Handler
+    D->>W: job ID (bounded channel)
+    W->>DB: CAS QUEUED→PROCESSING, new lease_token, insert attempt
+    alt 0 rows
+        DB-->>W: lost race → drop
+    else claimed
+        W->>H: Run(ctx with timeout, job)
+        loop every lease/3
+            W->>DB: renew lease WHERE lease_token = mine
+            DB-->>W: cancel_requested?
+        end
+        H-->>W: nil
+        W->>DB: PROCESSING→COMPLETED WHERE lease_token = mine, close attempt
+        W->>D: release slot
+    end
+```
+
+### Job retry 🔜
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant DB as SQLite
+    participant SC as Scheduler
+    participant D as Dispatcher
+    W->>DB: attempt FAILED (error, stack) WHERE lease_token = mine
+    alt attempts < max_attempts and error retryable
+        W->>DB: PROCESSING→RETRYING, run_at = now + backoff(n)
+        SC->>DB: (tick) RETRYING with run_at ≤ now → QUEUED
+        SC->>D: Enqueue
+    else exhausted or permanent
+        W->>DB: PROCESSING→DEAD_LETTER (or FAILED), event job.dead_lettered
+    end
+```
+
+### Worker crash recovery 🔜
+```mermaid
+sequenceDiagram
+    participant W1 as Worker 1 (crashes)
+    participant M as Monitor / lease reaper
+    participant DB as SQLite
+    participant W2 as Worker 2
+    W1->>DB: claim job J (token T1, lease 15s)
+    Note over W1: process killed / stalls
+    M->>DB: heartbeat missing → worker DEGRADED → OFFLINE
+    M->>DB: PROCESSING AND lease_expires_at < now → attempt ABANDONED, J→QUEUED
+    W2->>DB: claim J (token T2)
+    W2->>DB: ack J WHERE lease_token=T2 ✔
+    Note over W1: if W1 resumes
+    W1->>DB: ack J WHERE lease_token=T1 → 0 rows (fenced), stale_ack_rejected
+```
+
+### Job cancellation 🔜
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as API
+    participant DB as SQLite
+    participant W as Worker
+    C->>A: POST /jobs/:id/cancel
+    alt QUEUED / SCHEDULED / RETRYING
+        A->>DB: CAS → CANCELLED (+ event)
+        A-->>C: 200 CANCELLED
+    else PROCESSING
+        A->>DB: cancel_requested = 1
+        A-->>C: 202 cancellation requested
+        W->>DB: lease renew sees cancel_requested
+        W->>W: cancel handler ctx
+        W->>DB: PROCESSING→CANCELLED WHERE lease_token = mine
+    else terminal
+        A-->>C: 409 invalid_transition
+    end
+```
+
+## 7. API conventions ✅
+- JSON with `snake_case` fields; times are RFC 3339 UTC.
+- Strict decoding: unknown fields, trailing data, wrong types, and bodies over
+  `QF_MAX_PAYLOAD_BYTES` + 64 KiB are rejected (`400`/`413`).
+- Errors use one envelope:
+  `{"error":{"code","message","field?","request_id"}}`. Unknown errors become
+  an opaque `500` and are logged in full server-side.
+- `X-Request-ID` is propagated or minted, and becomes the log correlation ID.
+- CORS allows only listed origins. Security headers are set and API responses
+  are `no-store`.
+
+## 8. Deliberate scope limits (prototype)
+- **Auth**: the revised prototype spec omits JWT/API keys. The API binds to
+  `127.0.0.1` by default. Authentication is planned for after Phase 6.
+- **Race detector**: `go test -race` needs CGO/gcc, which is not installed on
+  the dev machine. Concurrency tests instead assert invariants (single winner,
+  single row) under real contention.
+- **Multi-node**: standalone workers can run as separate processes on the
+  **same machine** (shared SQLite file). Separate machines need the
+  PostgreSQL/Redis backends.

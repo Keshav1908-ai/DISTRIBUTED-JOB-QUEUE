@@ -1,0 +1,167 @@
+// Package config loads settings from the environment, optionally seeded from
+// a .env file. Real environment variables always win over the file.
+package config
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Config struct {
+	Env         string // development | production
+	HTTPAddr    string
+	DBPath      string
+	LogLevel    string // debug | info | warn | error
+	LogFormat   string // json | text
+	CORSOrigins []string
+
+	// Job defaults applied when a submission omits them.
+	DefaultMaxRetries     int
+	DefaultTimeoutSeconds int
+	MaxPayloadBytes       int
+
+	// Worker pool (used from Phase 2).
+	Workers           int
+	WorkerConcurrency int
+	EmbeddedWorkers   bool
+
+	ShutdownTimeout time.Duration
+}
+
+// Load reads envFile (if it exists) then the process environment.
+func Load(envFile string) (Config, error) {
+	if envFile != "" {
+		if err := loadDotEnv(envFile); err != nil && !os.IsNotExist(err) {
+			return Config{}, err
+		}
+	}
+	var errs []string
+	c := Config{
+		Env:                   str("QF_ENV", "development"),
+		HTTPAddr:              str("QF_HTTP_ADDR", "127.0.0.1:8080"),
+		DBPath:                str("QF_DB_PATH", "data/queueflow.db"),
+		LogLevel:              str("QF_LOG_LEVEL", "info"),
+		LogFormat:             str("QF_LOG_FORMAT", "text"),
+		CORSOrigins:           list("QF_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"),
+		DefaultMaxRetries:     integer("QF_DEFAULT_MAX_RETRIES", 3, &errs),
+		DefaultTimeoutSeconds: integer("QF_DEFAULT_TIMEOUT_SECONDS", 60, &errs),
+		MaxPayloadBytes:       integer("QF_MAX_PAYLOAD_BYTES", 256<<10, &errs),
+		Workers:               integer("QF_WORKERS", 4, &errs),
+		WorkerConcurrency:     integer("QF_WORKER_CONCURRENCY", 4, &errs),
+		EmbeddedWorkers:       boolean("QF_EMBEDDED_WORKERS", true, &errs),
+		ShutdownTimeout:       duration("QF_SHUTDOWN_TIMEOUT", 30*time.Second, &errs),
+	}
+	if c.DefaultMaxRetries < 0 || c.DefaultMaxRetries > 25 {
+		errs = append(errs, "QF_DEFAULT_MAX_RETRIES must be 0..25")
+	}
+	if c.DefaultTimeoutSeconds < 1 || c.DefaultTimeoutSeconds > 3600 {
+		errs = append(errs, "QF_DEFAULT_TIMEOUT_SECONDS must be 1..3600")
+	}
+	if c.Workers < 0 || c.Workers > 64 {
+		errs = append(errs, "QF_WORKERS must be 0..64")
+	}
+	if c.WorkerConcurrency < 1 || c.WorkerConcurrency > 256 {
+		errs = append(errs, "QF_WORKER_CONCURRENCY must be 1..256")
+	}
+	if c.MaxPayloadBytes < 1024 {
+		errs = append(errs, "QF_MAX_PAYLOAD_BYTES must be >= 1024")
+	}
+	if len(errs) > 0 {
+		return c, fmt.Errorf("config: %s", strings.Join(errs, "; "))
+	}
+	return c, nil
+}
+
+// loadDotEnv sets KEY=VALUE pairs that are not already in the environment.
+func loadDotEnv(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && strings.IndexByte(v[1:], v[0]) >= 0 {
+			// Quoted value: keep everything up to the closing quote.
+			v = v[1 : 1+strings.IndexByte(v[1:], v[0])]
+		} else if i := strings.Index(v, " #"); i >= 0 {
+			// Unquoted value: strip an inline " # comment".
+			v = strings.TrimSpace(v[:i])
+		}
+		if _, set := os.LookupEnv(k); !set {
+			os.Setenv(k, v)
+		}
+	}
+	return sc.Err()
+}
+
+func str(k, def string) string {
+	if v, ok := os.LookupEnv(k); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return def
+}
+
+func list(k, def string) []string {
+	var out []string
+	for _, p := range strings.Split(str(k, def), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func integer(k string, def int, errs *[]string) int {
+	v := str(k, "")
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		*errs = append(*errs, fmt.Sprintf("%s: not an integer: %q", k, v))
+		return def
+	}
+	return n
+}
+
+func boolean(k string, def bool, errs *[]string) bool {
+	v := str(k, "")
+	if v == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		*errs = append(*errs, fmt.Sprintf("%s: not a boolean: %q", k, v))
+		return def
+	}
+	return b
+}
+
+func duration(k string, def time.Duration, errs *[]string) time.Duration {
+	v := str(k, "")
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		*errs = append(*errs, fmt.Sprintf("%s: not a duration: %q", k, v))
+		return def
+	}
+	return d
+}
